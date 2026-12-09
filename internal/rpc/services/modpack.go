@@ -53,24 +53,7 @@ func NewModpackService(store *storage.Store, cfg *config.Config, uploadManager *
 
 // getIndexer creates an indexer by name, looking up the fuego API key from settings when needed.
 func (s *ModpackService) getIndexer(ctx context.Context, name string) (indexers.ModpackIndexer, error) {
-	apiKey := ""
-	if name == "fuego" {
-		globalSettings, _, err := s.store.GetGlobalSettings(ctx)
-		if err != nil || globalSettings == nil {
-			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to get global settings"))
-		}
-		if globalSettings.CFAPIKey != nil {
-			apiKey = *globalSettings.CFAPIKey
-		}
-		if apiKey == "" {
-			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("CurseForge API key not configured"))
-		}
-	}
-	idx, err := indexers.NewIndexer(name, apiKey, s.config)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, err)
-	}
-	return idx, nil
+	return newModpackIndexer(ctx, s.store, s.config, name)
 }
 
 // mapIndexerError maps IndexerError kinds to appropriate connect error codes.

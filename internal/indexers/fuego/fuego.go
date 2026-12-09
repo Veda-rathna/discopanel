@@ -125,6 +125,7 @@ type File struct {
 	Dependencies         []Dependency          `json:"dependencies"`
 	AlternateFileID      int                   `json:"alternateFileId"`
 	ServerPackFileID     *int                  `json:"serverPackFileId"`
+	IsServerPack         bool                  `json:"isServerPack"`
 }
 
 type Hash struct {

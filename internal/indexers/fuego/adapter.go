@@ -3,6 +3,7 @@ package fuego
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -112,9 +113,22 @@ func (f *FuegoIndexer) GetModpackFiles(ctx context.Context, modpackID string) ([
 		return nil, err
 	}
 
+	// Server pack files lack the manifest AUTO_CURSEFORGE needs, so they can't be
+	// installed as a modpack version. Skip them and list the rest newest first.
+	usable := make([]File, 0, len(files))
+	for _, file := range files {
+		if file.IsServerPack {
+			continue
+		}
+		usable = append(usable, file)
+	}
+	sort.SliceStable(usable, func(i, j int) bool {
+		return usable[i].FileDate.After(usable[j].FileDate)
+	})
+
 	// Convert Fuego files to generic files
-	result := make([]indexers.ModpackFile, len(files))
-	for i, file := range files {
+	result := make([]indexers.ModpackFile, len(usable))
+	for i, file := range usable {
 		converted := f.convertFile(file, modpackID)
 		converted.SortIndex = i
 		result[i] = converted
