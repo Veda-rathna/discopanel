@@ -299,6 +299,7 @@ func (s *ServerService) reconcileModpackPin(ctx context.Context, server *storage
 		if mp := s.findServerModpack(ctx, server, cfg); supportsModpackVersions(mp) {
 			if installed := installedModpackVersion(server.DataPath, mp.Indexer); installed != "" {
 				applyModpackConfig(server, cfg, mp, installed)
+				s.fillCurseForgeAPIKey(ctx, server, cfg)
 				server.ModpackID = mp.ID
 				server.ModpackVersionID = installed
 				changed = true
@@ -338,4 +339,22 @@ func (s *ServerService) applyModpackPinBeforeStart(ctx context.Context, server *
 	if err := s.store.UpdateServer(ctx, server); err != nil {
 		s.log.Error("Failed to clear container ID after modpack pin: %v", err)
 	}
+}
+
+// fillCurseForgeAPIKey copies the panel's CurseForge API key into a server's
+// config when the server has none. Servers created before the key was set
+// would otherwise depend on the image's built-in key (missing on Java 8 images).
+func (s *ServerService) fillCurseForgeAPIKey(ctx context.Context, server *storage.Server, cfg *storage.ServerConfig) {
+	if server.ModLoader != storage.ModLoaderAutoCurseForge {
+		return
+	}
+	if (cfg.CFAPIKey != nil && *cfg.CFAPIKey != "") || (cfg.CFAPIKeyFile != nil && *cfg.CFAPIKeyFile != "") {
+		return
+	}
+	global, _, err := s.store.GetGlobalSettings(ctx)
+	if err != nil || global == nil || global.CFAPIKey == nil || *global.CFAPIKey == "" {
+		return
+	}
+	key := *global.CFAPIKey
+	cfg.CFAPIKey = &key
 }

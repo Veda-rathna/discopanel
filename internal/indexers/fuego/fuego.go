@@ -125,6 +125,7 @@ type File struct {
 	Dependencies         []Dependency          `json:"dependencies"`
 	AlternateFileID      int                   `json:"alternateFileId"`
 	ServerPackFileID     *int                  `json:"serverPackFileId"`
+	IsServerPack         bool                  `json:"isServerPack"`
 }
 
 type Hash struct {
@@ -203,14 +204,36 @@ func (c *Client) GetModpackFiles(ctx context.Context, modID int) ([]File, error)
 		return nil, indexers.NewAuthConfigError("fuego", "API key not configured")
 	}
 
-	var result struct {
-		Data []File `json:"data"`
-	}
-	if err := c.http.DoJSON(ctx, fmt.Sprintf("%s/mods/%d/files", BaseURL, modID), &result); err != nil {
-		return nil, err
+	// The files endpoint is paginated (max 50 per page, index+pageSize <= 10000).
+	// Fetch every page so older versions can be selected for downgrades.
+	const pageSize = 50
+	const maxResults = 10000
+	var files []File
+	for index := 0; index+pageSize <= maxResults; index += pageSize {
+		var result struct {
+			Data       []File `json:"data"`
+			Pagination struct {
+				Index       int `json:"index"`
+				PageSize    int `json:"pageSize"`
+				ResultCount int `json:"resultCount"`
+				TotalCount  int `json:"totalCount"`
+			} `json:"pagination"`
+		}
+		url := fmt.Sprintf("%s/mods/%d/files?index=%d&pageSize=%d", BaseURL, modID, index, pageSize)
+		if err := c.http.DoJSON(ctx, url, &result); err != nil {
+			if len(files) > 0 {
+				// Return what we have rather than nothing
+				break
+			}
+			return nil, err
+		}
+		files = append(files, result.Data...)
+		if len(result.Data) < pageSize || (result.Pagination.TotalCount > 0 && len(files) >= result.Pagination.TotalCount) {
+			break
+		}
 	}
 
-	return result.Data, nil
+	return files, nil
 }
 
 func (c *Client) GetModpack(ctx context.Context, modID int) (*Modpack, error) {

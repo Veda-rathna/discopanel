@@ -661,6 +661,7 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 			// Pick the version: an explicit choice, or (with auto-update off) the newest version, pinned
 			version := s.chooseModpackVersion(ctx, server, modpack, msg.ModpackVersionId, !server.DisableModpackAutoUpdate, false)
 			applyModpackConfig(server, serverConfig, modpack, version)
+			s.fillCurseForgeAPIKey(ctx, server, serverConfig)
 			server.ModpackVersionID = version
 			s.log.Info("Configured modpack %s for server %s (version: %q, auto-update: %v)", modpack.ID, server.ID, version, !server.DisableModpackAutoUpdate)
 		}
@@ -923,6 +924,7 @@ func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v
 		if supportsModpackVersions(modpack) {
 			version := s.chooseModpackVersion(ctx, server, modpack, requestedVersion, !server.DisableModpackAutoUpdate, preferInstalled)
 			applyModpackConfig(server, serverConfig, modpack, version)
+			s.fillCurseForgeAPIKey(ctx, server, serverConfig)
 			server.ModpackID = modpack.ID
 			server.ModpackVersionID = version
 			if err := s.store.UpdateServerConfig(ctx, serverConfig); err != nil {
