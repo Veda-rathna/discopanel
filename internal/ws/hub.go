@@ -59,6 +59,10 @@ type Client struct {
 	conn *websocket.Conn
 	send chan []byte
 
+	// sendMu guards send against being written after the hub closes it
+	sendMu     sync.Mutex
+	sendClosed bool
+
 	// Authentication
 	user          *auth.AuthenticatedUser
 	authenticated bool
@@ -103,7 +107,10 @@ func (h *Hub) Run() {
 			h.clientsMu.Lock()
 			if _, ok := h.clients[client]; ok {
 				delete(h.clients, client)
+				client.sendMu.Lock()
+				client.sendClosed = true
 				close(client.send)
+				client.sendMu.Unlock()
 			}
 			h.clientsMu.Unlock()
 			h.log.Debug("WebSocket client disconnected")
@@ -357,11 +364,12 @@ func (c *Client) handleUnsubscribe(msg *v1.UnsubscribeMessage) {
 	c.subscriptionsMu.Lock()
 	if ch, exists := c.subscriptions[msg.ServerId]; exists {
 		delete(c.subscriptions, msg.ServerId)
-		if err == nil && server.ContainerID != "" {
-			c.hub.logStreamer.Unsubscribe(server.ContainerID, ch)
-		} else {
-			close(ch) // Close the channel to stop the forwardLogs goroutine
+		containerID := ""
+		if err == nil {
+			containerID = server.ContainerID
 		}
+		// Unsubscribe closes the channel, which stops the forwardLogs goroutine
+		c.hub.logStreamer.Unsubscribe(containerID, ch)
 	}
 	c.subscriptionsMu.Unlock()
 
@@ -442,10 +450,11 @@ func (c *Client) cleanup() {
 
 	ctx := context.Background()
 	for serverId, ch := range c.subscriptions {
-		server, err := c.hub.store.GetServer(ctx, serverId)
-		if err == nil && server.ContainerID != "" {
-			c.hub.logStreamer.Unsubscribe(server.ContainerID, ch)
+		containerID := ""
+		if server, err := c.hub.store.GetServer(ctx, serverId); err == nil {
+			containerID = server.ContainerID
 		}
+		c.hub.logStreamer.Unsubscribe(containerID, ch)
 	}
 	c.subscriptions = make(map[string]chan *v1.LogEntry)
 }
@@ -458,6 +467,11 @@ func (c *Client) sendMessage(msg *v1.WebSocketServerMessage) {
 		return
 	}
 
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	if c.sendClosed {
+		return
+	}
 	select {
 	case c.send <- data:
 	default:

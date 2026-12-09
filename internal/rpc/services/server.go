@@ -619,26 +619,23 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 				sourcePath := modpackFile[0].DownloadURL
 				destPath := filepath.Join(server.DataPath, "modpack.zip")
 
-				// Copy the modpack file
-				if sourceFile, err := os.Open(sourcePath); err == nil {
-					defer sourceFile.Close()
-					if destFile, err := os.Create(destPath); err == nil {
-						defer destFile.Close()
-						io.Copy(destFile, sourceFile)
+				// Copy the modpack file. Only point the server at it if the copy
+				// fully succeeded, otherwise the container fails on a truncated zip.
+				if err := files.CopyFile(sourcePath, destPath); err != nil {
+					s.log.Error("Failed to copy manual modpack %s: %v", sourcePath, err)
+				} else {
+					// Set CF_MODPACK_ZIP for manual modpack
+					cfModpackZip := "/data/modpack.zip"
+					serverConfig.CFModpackZip = &cfModpackZip
 
-						// Set CF_MODPACK_ZIP for manual modpack
-						cfModpackZip := "/data/modpack.zip"
-						serverConfig.CFModpackZip = &cfModpackZip
-
-						// Set a dummy slug
-						cfSlug := "manual-" + modpack.ID
-						serverConfig.CFSlug = &cfSlug
-					}
+					// Set a dummy slug
+					cfSlug := "manual-" + modpack.ID
+					serverConfig.CFSlug = &cfSlug
 				}
 			}
 		} else if modpackURL != "" && server.ModLoader == storage.ModLoaderAutoCurseForge {
-			// If version is pinned, append /files/<id>
-			if msg.ModpackVersionId != "" {
+			// If version is pinned, append /files/<id> ("latest" means not pinned)
+			if msg.ModpackVersionId != "" && msg.ModpackVersionId != "latest" {
 				versionedURL := fmt.Sprintf("%s/files/%s", modpackURL, msg.ModpackVersionId)
 				serverConfig.CFPageURL = &versionedURL
 			} else {
@@ -1075,33 +1072,26 @@ func (s *ServerService) StartServer(ctx context.Context, req *connect.Request[v1
 			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to get server configuration"))
 		}
 
-		// Recreate container
+		// Recreate container. A container that failed to start is not running, so
+		// RecreateContainer will not start the replacement on its own.
 		result, err := s.docker.RecreateContainer(ctx, server.ContainerID, server, serverConfig)
+		if err == nil && !result.WasRunning {
+			err = s.docker.StartContainer(ctx, result.NewContainerID)
+		}
 		if err != nil {
-			s.log.Error("Failed to recreate container: %v", err)
+			s.log.Error("Failed to recreate and start container: %v", err)
+			server.Status = storage.StatusError
 			if result != nil && result.NewContainerID != "" {
-				// Container was created but failed to start
 				server.ContainerID = result.NewContainerID
-				server.Status = storage.StatusError
 			} else {
-				// Complete failure
-				server.Status = storage.StatusError
 				server.ContainerID = ""
 			}
-		} else {
-			server.ContainerID = result.NewContainerID
-			if result.WasRunning {
-				server.Status = storage.StatusRunning
-			} else {
-				server.Status = storage.StatusStopped
+			if updateErr := s.store.UpdateServer(ctx, server); updateErr != nil {
+				s.log.Error("Failed to update server after container recreation: %v", updateErr)
 			}
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to start server"))
 		}
-
-		// Update server with new container ID and status
-		if err := s.store.UpdateServer(ctx, server); err != nil {
-			s.log.Error("Failed to update server after container recreation: %v", err)
-			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to update server after container recreation"))
-		}
+		server.ContainerID = result.NewContainerID
 	}
 
 	// Update server status
@@ -1244,6 +1234,13 @@ func (s *ServerService) RestartServer(ctx context.Context, req *connect.Request[
 			s.log.Error("Failed to update server status: %v", err)
 		}
 
+		// Register proxy route
+		if s.proxy != nil && server.ProxyHostname != "" {
+			if err := s.proxy.UpdateServerRoute(server); err != nil {
+				s.log.Error("Failed to update proxy route: %v", err)
+			}
+		}
+
 		// Clear ephemeral configuration fields
 		if err := s.store.ClearEphemeralConfigFields(ctx, server.ID); err != nil {
 			s.log.Error("Failed to clear ephemeral config fields: %v", err)
@@ -1274,6 +1271,13 @@ func (s *ServerService) RestartServer(ctx context.Context, req *connect.Request[
 	server.LastStarted = &now
 	if err := s.store.UpdateServer(ctx, server); err != nil {
 		s.log.Error("Failed to update server status: %v", err)
+	}
+
+	// Re-register proxy route (it is removed when a server is stopped)
+	if s.proxy != nil && server.ProxyHostname != "" {
+		if err := s.proxy.UpdateServerRoute(server); err != nil {
+			s.log.Error("Failed to update proxy route: %v", err)
+		}
 	}
 
 	// Clear ephemeral configuration fields
@@ -1321,10 +1325,14 @@ func (s *ServerService) RecreateServer(ctx context.Context, req *connect.Request
 
 	server.ContainerID = result.NewContainerID
 
-	// Update server status
-	now := time.Now()
-	server.Status = storage.StatusStarting
-	server.LastStarted = &now
+	// Update server status (the new container is only started if the old one was running)
+	if result.WasRunning {
+		now := time.Now()
+		server.Status = storage.StatusStarting
+		server.LastStarted = &now
+	} else {
+		server.Status = storage.StatusStopped
+	}
 
 	if err := s.store.UpdateServer(ctx, server); err != nil {
 		s.log.Error("Failed to update server: %v", err)
