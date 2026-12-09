@@ -39,6 +39,7 @@ type Scheduler struct {
 
 	// Execution tracking
 	runningExecutions map[string]context.CancelFunc // executionID -> cancel func
+	runningTasks      map[string]bool               // taskID -> a scheduled run is in flight
 	executionMu       sync.RWMutex
 
 	// Cron parser
@@ -86,6 +87,7 @@ func NewScheduler(store *storage.Store, docker *docker.Client, sender *command.S
 		stopChan:          make(chan struct{}),
 		runningExecutions: make(map[string]context.CancelFunc),
 		ingameLastRun:     make(map[string]time.Time),
+		runningTasks:      make(map[string]bool),
 		cronParser:        cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow),
 	}
 }
@@ -216,10 +218,26 @@ func (s *Scheduler) checkAndRunDueTasks() {
 	}
 
 	for _, task := range tasks {
+		// next_run is only advanced once a run finishes, so a task that takes
+		// longer than the check interval (e.g. a big backup) would otherwise be
+		// launched again on every tick while the first run is still going.
+		s.executionMu.Lock()
+		if s.runningTasks[task.ID] {
+			s.executionMu.Unlock()
+			continue
+		}
+		s.runningTasks[task.ID] = true
+		s.executionMu.Unlock()
+
 		// Execute task asynchronously
 		s.wg.Add(1)
 		go func(t *storage.ScheduledTask) {
 			defer s.wg.Done()
+			defer func() {
+				s.executionMu.Lock()
+				delete(s.runningTasks, t.ID)
+				s.executionMu.Unlock()
+			}()
 			s.executeTask(t, "scheduled", v1.TriggeredEventType_TRIGGERED_EVENT_TYPE_UNSPECIFIED, nil)
 		}(task)
 	}

@@ -420,11 +420,28 @@ func (ls *LogStreamer) Unsubscribe(containerID string, ch chan *v1.LogEntry) {
 	ls.subMu.Lock()
 	defer ls.subMu.Unlock()
 
-	if subs, ok := ls.subscribers[containerID]; ok {
+	// Look under the given container first, then everywhere else: the
+	// subscription may have been migrated to a recreated container. The channel
+	// is closed exactly once, and only if it was still registered, so the
+	// streamer never sends on a closed channel and nothing is closed twice.
+	remove := func(id string) bool {
+		subs, ok := ls.subscribers[id]
+		if !ok || !subs[ch] {
+			return false
+		}
 		delete(subs, ch)
-		close(ch)
 		if len(subs) == 0 {
-			delete(ls.subscribers, containerID)
+			delete(ls.subscribers, id)
+		}
+		close(ch)
+		return true
+	}
+	if remove(containerID) {
+		return
+	}
+	for id := range ls.subscribers {
+		if remove(id) {
+			return
 		}
 	}
 }
@@ -451,22 +468,13 @@ func (ls *LogStreamer) MigrateSubscribers(oldContainerID, newContainerID string)
 
 // broadcast sends a log entry to all subscribers for a container
 func (ls *LogStreamer) broadcast(containerID string, entry *v1.LogEntry) {
+	// Hold the read lock while sending: Unsubscribe closes channels under the
+	// write lock, so sending after releasing it could hit a closed channel and
+	// panic. Sends are non-blocking, so the lock is held only briefly.
 	ls.subMu.RLock()
-	subs, ok := ls.subscribers[containerID]
-	if !ok || len(subs) == 0 {
-		ls.subMu.RUnlock()
-		return
-	}
+	defer ls.subMu.RUnlock()
 
-	// Copy subscriber list to avoid holding lock during sends
-	channels := make([]chan *v1.LogEntry, 0, len(subs))
-	for ch := range subs {
-		channels = append(channels, ch)
-	}
-	ls.subMu.RUnlock()
-
-	// Non-blocking send to all subscribers
-	for _, ch := range channels {
+	for ch := range ls.subscribers[containerID] {
 		select {
 		case ch <- entry:
 		default:

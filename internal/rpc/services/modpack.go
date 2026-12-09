@@ -531,10 +531,18 @@ func (s *ModpackService) ImportUploadedModpack(ctx context.Context, req *connect
 
 	// Look for manifest.json to determine modpack type
 	var manifestFile *zip.File
+	// Prefer the root manifest.json (CurseForge layout). Mods and configs under
+	// overrides/ can ship their own manifest.json files, so a nested one is only
+	// used as a fallback, choosing the shallowest.
 	for _, f := range zipReader.File {
-		if f.Name == "manifest.json" || strings.HasSuffix(f.Name, "/manifest.json") {
+		if f.Name == "manifest.json" {
 			manifestFile = f
 			break
+		}
+		if strings.HasSuffix(f.Name, "/manifest.json") && !strings.HasPrefix(f.Name, "overrides/") {
+			if manifestFile == nil || strings.Count(f.Name, "/") < strings.Count(manifestFile.Name, "/") {
+				manifestFile = f
+			}
 		}
 	}
 

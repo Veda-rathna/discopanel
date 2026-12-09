@@ -44,9 +44,12 @@ func ReadVarInt(r io.Reader) (VarInt, error) {
 }
 
 // WriteVarInt writes a variable-length integer to the writer
-func WriteVarInt(w io.Writer, value VarInt) error {
+func WriteVarInt(w io.Writer, v VarInt) error {
+	// Shift as unsigned so negative values terminate (an arithmetic shift of a
+	// negative int32 never reaches zero and would loop forever).
+	value := uint32(v)
 	for {
-		if (value & ^0x7F) == 0 {
+		if (value & ^uint32(0x7F)) == 0 {
 			return binary.Write(w, binary.BigEndian, byte(value))
 		}
 
@@ -60,11 +63,11 @@ func WriteVarInt(w io.Writer, value VarInt) error {
 
 // Len returns the length of the VarInt when encoded
 func (v VarInt) Len() int {
-	value := int32(v)
+	value := uint32(v)
 	length := 0
 	for {
 		length++
-		if (value & ^0x7F) == 0 {
+		if (value & ^uint32(0x7F)) == 0 {
 			break
 		}
 		value >>= 7
@@ -123,6 +126,10 @@ func ReadHandshakePacket(r io.Reader) (*HandshakePacket, error) {
 	addressLen, err := ReadVarInt(buf)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read address length: %w", err)
+	}
+
+	if addressLen < 0 || int64(addressLen) > int64(buf.Len()) {
+		return nil, fmt.Errorf("invalid address length: %d", addressLen)
 	}
 
 	addressBytes := make([]byte, addressLen)

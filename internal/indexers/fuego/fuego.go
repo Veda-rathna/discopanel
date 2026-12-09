@@ -165,6 +165,7 @@ const (
 	ModLoaderNeoForge   ModLoaderType = 6
 )
 
+// index is the zero-based position of the first result (an offset, not a page number).
 func (c *Client) SearchModpacks(ctx context.Context, query string, gameVersion string, modLoader ModLoaderType, index, pageSize int) (*SearchModsResponse, error) {
 	if c.apiKey == "" {
 		return nil, indexers.NewAuthConfigError("fuego", "API key not configured")
@@ -203,14 +204,29 @@ func (c *Client) GetModpackFiles(ctx context.Context, modID int) ([]File, error)
 		return nil, indexers.NewAuthConfigError("fuego", "API key not configured")
 	}
 
-	var result struct {
-		Data []File `json:"data"`
-	}
-	if err := c.http.DoJSON(ctx, fmt.Sprintf("%s/mods/%d/files", BaseURL, modID), &result); err != nil {
-		return nil, err
+	// The files endpoint is paginated (max 50 per page). Without paging, any
+	// modpack with more than 50 files would silently lose its older versions.
+	const pageSize = 50
+	const maxFiles = 10000 // CurseForge rejects index+pageSize > 10000
+
+	var all []File
+	for index := 0; index < maxFiles; index += pageSize {
+		var result struct {
+			Data       []File     `json:"data"`
+			Pagination Pagination `json:"pagination"`
+		}
+		url := fmt.Sprintf("%s/mods/%d/files?index=%d&pageSize=%d", BaseURL, modID, index, pageSize)
+		if err := c.http.DoJSON(ctx, url, &result); err != nil {
+			return nil, err
+		}
+		all = append(all, result.Data...)
+
+		if len(result.Data) < pageSize || (result.Pagination.TotalCount > 0 && len(all) >= result.Pagination.TotalCount) {
+			break
+		}
 	}
 
-	return result.Data, nil
+	return all, nil
 }
 
 func (c *Client) GetModpack(ctx context.Context, modID int) (*Modpack, error) {

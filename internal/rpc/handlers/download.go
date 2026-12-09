@@ -1,7 +1,7 @@
 package handlers
 
 import (
-	"fmt"
+	"mime"
 	"net/http"
 	"os"
 	"strings"
@@ -85,7 +85,11 @@ func NewDownloadStreamHandler(downloadManager *download.Manager, authManager *au
 		}
 
 		// Set download headers
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, session.Filename))
+		disposition := mime.FormatMediaType("attachment", map[string]string{"filename": session.Filename})
+		if disposition == "" {
+			disposition = "attachment"
+		}
+		w.Header().Set("Content-Disposition", disposition)
 
 		// Handles range headers, conditional requests, and Content-Length
 		http.ServeContent(w, r, session.Filename, stat.ModTime(), file)

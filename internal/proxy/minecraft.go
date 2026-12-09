@@ -177,10 +177,18 @@ func (p *MinecraftProxy) handleConnection(clientConn net.Conn) {
 		hostname = hostname[:idx]
 		p.logger.Debug("Null byte(s) detected, trimmed suffix null termination: %s", hostname)
 	}
+	// Clients that resolved the address via an SRV record may send a fully
+	// qualified name with a trailing dot ("mc.example.com.")
+	hostname = strings.TrimSuffix(hostname, ".")
 
 	// Find the route
+	// Copy the route under the lock; UpdateRoute/SetRouteActive mutate it in place
 	p.routesMutex.RLock()
-	route, exists := p.routes[hostname]
+	var route Route
+	routePtr, exists := p.routes[hostname]
+	if exists {
+		route = *routePtr
+	}
 	p.routesMutex.RUnlock()
 
 	if !exists || !route.Active {

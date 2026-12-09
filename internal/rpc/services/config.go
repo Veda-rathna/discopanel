@@ -85,7 +85,7 @@ func (s *ConfigService) UpdateServerConfig(ctx context.Context, req *connect.Req
 	// Get existing config
 	config, err := s.store.GetServerConfig(ctx, msg.ServerId)
 	if err != nil {
-		if err == gorm.ErrRecordNotFound {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			config = s.store.CreateDefaultServerConfig(msg.ServerId)
 		} else {
 			s.log.Error("Failed to get server config: %v", err)
