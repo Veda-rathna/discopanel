@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
@@ -238,6 +239,12 @@ func (s *ModService) ImportUploadedMod(ctx context.Context, req *connect.Request
 	if err != nil {
 		s.log.Error("Failed to get upload session: %v", err)
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("upload session not found or not completed"))
+	}
+
+	// Strip any directory components from the client-supplied filename
+	originalFilename = filepath.Base(filepath.Clean("/" + strings.ReplaceAll(originalFilename, "\\", "/")))
+	if originalFilename == "/" || originalFilename == "." || originalFilename == ".." {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid filename"))
 	}
 
 	// Validate file is appropriate for this mod loader

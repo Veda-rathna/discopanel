@@ -293,21 +293,25 @@ func (s *Server) authInterceptor() connect.UnaryInterceptorFunc {
 				return next(ctx, req)
 			}
 
-			// Check resource permission
-			if perm, ok := rbac.ProcedurePermissions[procedure]; ok {
-				if s.enforcer != nil {
-					objectID := "*"
-					if perm.ObjectIDField != "" {
-						objectID = extractObjectID(req, perm.ObjectIDField)
-					}
-					allowed, err := s.enforcer.Enforce(user.Roles, perm.Resource, perm.Action, objectID)
-					if err != nil {
-						s.log.Error("RBAC enforcement error: %v", err)
-						return nil, connect.NewError(connect.CodeInternal, err)
-					}
-					if !allowed {
-						return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("insufficient permissions for %s/%s", perm.Resource, perm.Action))
-					}
+			// Check resource permission. Procedures with no RBAC mapping are denied
+			// so a newly added RPC can never be reached without an explicit permission.
+			perm, ok := rbac.ProcedurePermissions[procedure]
+			if !ok {
+				s.log.Error("RBAC: no permission mapping for procedure %s, denying", procedure)
+				return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("no permission mapping for %s", procedure))
+			}
+			if s.enforcer != nil {
+				objectID := "*"
+				if perm.ObjectIDField != "" {
+					objectID = extractObjectID(req, perm.ObjectIDField)
+				}
+				allowed, err := s.enforcer.Enforce(user.Roles, perm.Resource, perm.Action, objectID)
+				if err != nil {
+					s.log.Error("RBAC enforcement error: %v", err)
+					return nil, connect.NewError(connect.CodeInternal, err)
+				}
+				if !allowed {
+					return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("insufficient permissions for %s/%s", perm.Resource, perm.Action))
 				}
 			}
 
