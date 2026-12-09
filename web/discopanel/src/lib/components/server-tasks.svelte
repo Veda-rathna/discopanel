@@ -99,6 +99,32 @@
 	let backupRetentionDays = $state(7);
 	let backupMinBackups = $state(3);
 	let backupMaxBackups = $state(0);
+	let backupScope = $state<'world' | 'full' | 'custom'>('world');
+	let backupExclude = $state('');
+	let backupAnnounce = $state(false);
+	let ingameEnabled = $state(false);
+	let ingameCommand = $state('backup');
+	let ingamePermission = $state<'ops' | 'everyone' | 'list'>('ops');
+	let ingamePlayers = $state('');
+	let ingameCooldownMins = $state(10);
+
+	const backupScopeLabels: Record<string, string> = {
+		world: 'World only (world + nether + end)',
+		full: 'Whole server folder (mods, configs, world...)',
+		custom: 'Custom paths'
+	};
+	const ingamePermissionLabels: Record<string, string> = {
+		ops: 'Server operators (ops) only',
+		everyone: 'Every player',
+		list: 'Only the players listed below'
+	};
+
+	function splitList(value: string): string[] {
+		return value
+			.split(/[,\n]/)
+			.map((p) => p.trim())
+			.filter(Boolean);
+	}
 
 	const dialogSections = $derived<
 		{
@@ -374,6 +400,14 @@
 		backupRetentionDays = 7;
 		backupMinBackups = 3;
 		backupMaxBackups = 0;
+		backupScope = 'world';
+		backupExclude = '';
+		backupAnnounce = false;
+		ingameEnabled = false;
+		ingameCommand = 'backup';
+		ingamePermission = 'ops';
+		ingamePlayers = '';
+		ingameCooldownMins = 10;
 		activeSection = 'general';
 		taskConfig = '';
 		eventTriggers = [TriggeredEventType.SERVER_START];
@@ -427,6 +461,25 @@
 		backupRetentionDays = typeof parsed.retention_days === 'number' ? parsed.retention_days : 0;
 		backupMinBackups = typeof parsed.min_backups === 'number' ? parsed.min_backups : 0;
 		backupMaxBackups = typeof parsed.max_backups === 'number' ? parsed.max_backups : 0;
+		backupScope =
+			parsed.scope === 'world' || parsed.scope === 'full' || parsed.scope === 'custom'
+				? parsed.scope
+				: Array.isArray(parsed.paths) && parsed.paths.length > 0
+					? 'custom'
+					: 'world';
+		backupExclude = Array.isArray(parsed.exclude) ? parsed.exclude.join(', ') : '';
+		backupAnnounce = parsed.announce === true;
+		const ingame = (
+			parsed.ingame && typeof parsed.ingame === 'object' ? parsed.ingame : {}
+		) as Record<string, unknown>;
+		ingameEnabled = ingame.enabled === true;
+		ingameCommand =
+			typeof ingame.command === 'string' && ingame.command ? ingame.command : 'backup';
+		ingamePermission =
+			ingame.permission === 'everyone' || ingame.permission === 'list' ? ingame.permission : 'ops';
+		ingamePlayers = Array.isArray(ingame.players) ? ingame.players.join(', ') : '';
+		ingameCooldownMins =
+			typeof ingame.cooldown_secs === 'number' ? Math.round(ingame.cooldown_secs / 60) : 10;
 
 		taskConfig = task.config;
 		eventTriggers =
@@ -476,14 +529,25 @@
 			case TaskType.BACKUP:
 				return JSON.stringify({
 					backup_name: backupName.trim(),
-					paths: backupPaths
-						.split(',')
-						.map((p) => p.trim())
-						.filter(Boolean),
+					scope: backupScope,
+					paths: backupScope === 'custom' ? splitList(backupPaths) : [],
+					exclude: splitList(backupExclude),
 					compress: backupCompress,
 					retention_days: backupRetentionDays,
 					min_backups: backupMinBackups,
-					max_backups: backupMaxBackups
+					max_backups: backupMaxBackups,
+					announce: backupAnnounce,
+					ingame: {
+						enabled: ingameEnabled,
+						command:
+							ingameCommand
+								.trim()
+								.replace(/^[/!]+/, '')
+								.toLowerCase() || 'backup',
+						permission: ingamePermission,
+						players: splitList(ingamePlayers),
+						cooldown_secs: Math.max(0, Math.round((ingameCooldownMins || 0) * 60))
+					}
 				});
 			default:
 				return '';
@@ -1159,16 +1223,55 @@
 										</p>
 									</div>
 									<div class="space-y-3">
-										<Label for="backupPaths">Paths to Include</Label>
+										<Label>What to Back Up</Label>
+										<Select.Root
+											type="single"
+											name="backupScope"
+											value={backupScope}
+											onValueChange={(v) => {
+												if (v === 'world' || v === 'full' || v === 'custom') backupScope = v;
+											}}
+										>
+											<Select.Trigger class="h-11! w-full">
+												{backupScopeLabels[backupScope]}
+											</Select.Trigger>
+											<Select.Content>
+												{#each Object.entries(backupScopeLabels) as [value, label] (value)}
+													<Select.Item {value} {label}>{label}</Select.Item>
+												{/each}
+											</Select.Content>
+										</Select.Root>
+										<p class="text-sm text-muted-foreground">
+											"Whole server folder" also saves mods, configs and plugins, so a broken
+											modpack update can be rolled back completely.
+										</p>
+									</div>
+									{#if backupScope === 'custom'}
+										<div class="space-y-3">
+											<Label for="backupPaths">Paths to Include</Label>
+											<Input
+												id="backupPaths"
+												bind:value={backupPaths}
+												placeholder="world, world_nether, world_the_end, config"
+												class="h-11 font-mono"
+											/>
+											<p class="text-sm text-muted-foreground">
+												Comma-separated files or folders relative to the server directory.
+											</p>
+										</div>
+									{/if}
+									<div class="space-y-3">
+										<Label for="backupExclude">Exclude</Label>
 										<Input
-											id="backupPaths"
-											bind:value={backupPaths}
-											placeholder="world, world_nether, world_the_end"
+											id="backupExclude"
+											bind:value={backupExclude}
+											placeholder="logs/, crash-reports/, *.log, cache/"
 											class="h-11 font-mono"
 										/>
 										<p class="text-sm text-muted-foreground">
-											Comma-separated paths relative to the server directory. Leave empty to back up
-											the world directory.
+											Comma-separated patterns to skip. A trailing / matches folders only; patterns
+											without a / match at any depth (e.g. <code>*.log</code>); patterns with a /
+											match from the server folder (e.g. <code>world/DIM-1</code>).
 										</p>
 									</div>
 									<label
@@ -1223,6 +1326,94 @@
 												Hard cap, oldest deleted first. 0 = unlimited
 											</p>
 										</div>
+									</div>
+									<label
+										class="flex cursor-pointer items-start gap-4 rounded-lg border p-4 transition-colors hover:bg-muted/50"
+									>
+										<Switch bind:checked={backupAnnounce} class="mt-0.5" />
+										<div class="space-y-1">
+											<span class="font-medium">Announce in Chat</span>
+											<p class="text-sm text-muted-foreground">
+												Tell everyone online when a backup starts and finishes
+											</p>
+										</div>
+									</label>
+									<div class="space-y-4 rounded-lg border p-4">
+										<label class="flex cursor-pointer items-start gap-4">
+											<Switch bind:checked={ingameEnabled} class="mt-0.5" />
+											<div class="space-y-1">
+												<span class="font-medium">Allow In-Game Backup Command</span>
+												<p class="text-sm text-muted-foreground">
+													Players can start this backup from inside Minecraft by typing
+													<code>/{ingameCommand || 'backup'}</code> (Paper, Spigot, Purpur and other
+													plugin servers) or <code>!{ingameCommand || 'backup'}</code> in chat (works
+													on every server, including Forge, NeoForge, Fabric and CurseForge modpacks).
+													No plugin or mod is needed.
+												</p>
+											</div>
+										</label>
+										{#if ingameEnabled}
+											<div class="grid grid-cols-2 gap-6">
+												<div class="space-y-3">
+													<Label for="ingameCommand">Command Word</Label>
+													<Input
+														id="ingameCommand"
+														bind:value={ingameCommand}
+														placeholder="backup"
+														class="h-11 font-mono"
+													/>
+												</div>
+												<div class="space-y-3">
+													<Label for="ingameCooldown">Cooldown (minutes)</Label>
+													<Input
+														id="ingameCooldown"
+														type="number"
+														bind:value={ingameCooldownMins}
+														min={0}
+														class="h-11"
+													/>
+													<p class="text-sm text-muted-foreground">
+														Minimum gap between in-game backups. 0 = none
+													</p>
+												</div>
+											</div>
+											<div class="space-y-3">
+												<Label>Who Can Use It</Label>
+												<Select.Root
+													type="single"
+													name="ingamePermission"
+													value={ingamePermission}
+													onValueChange={(v) => {
+														if (v === 'ops' || v === 'everyone' || v === 'list')
+															ingamePermission = v;
+													}}
+												>
+													<Select.Trigger class="h-11! w-full">
+														{ingamePermissionLabels[ingamePermission]}
+													</Select.Trigger>
+													<Select.Content>
+														{#each Object.entries(ingamePermissionLabels) as [value, label] (value)}
+															<Select.Item {value} {label}>{label}</Select.Item>
+														{/each}
+													</Select.Content>
+												</Select.Root>
+											</div>
+											{#if ingamePermission === 'list'}
+												<div class="space-y-3">
+													<Label for="ingamePlayers">Allowed Players</Label>
+													<Input
+														id="ingamePlayers"
+														bind:value={ingamePlayers}
+														placeholder="Steve, Alex"
+														class="h-11 font-mono"
+													/>
+												</div>
+											{/if}
+											<p class="text-sm text-muted-foreground">
+												The task must be enabled for the command to work. Only one backup runs per
+												server at a time.
+											</p>
+										{/if}
 									</div>
 									<p class="text-sm text-muted-foreground">
 										World saving is automatically paused and flushed while the backup runs, then
@@ -1589,7 +1780,9 @@
 											? 'Manual'
 											: execution.trigger === 'event'
 												? 'Event'
-												: 'Scheduled'}
+												: execution.trigger.startsWith('ingame')
+													? `In-game${execution.trigger.includes(':') ? ` (${execution.trigger.split(':')[1]})` : ''}`
+													: 'Scheduled'}
 									</span>
 								</div>
 								{#if execution.duration}

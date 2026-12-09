@@ -294,6 +294,11 @@ func (s *TaskService) CreateTask(ctx context.Context, req *connect.Request[v1.Cr
 			return nil, connect.NewError(connect.CodeInvalidArgument, err)
 		}
 	}
+	if taskType == storage.TaskTypeBackup {
+		if err := scheduler.ValidateBackupConfig(msg.Config); err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		}
+	}
 
 	// Create task
 	task := &storage.ScheduledTask{
@@ -420,6 +425,11 @@ func (s *TaskService) UpdateTask(ctx context.Context, req *connect.Request[v1.Up
 	// Validate webhook task config
 	if task.TaskType == storage.TaskTypeWebhook {
 		if err := validateWebhookConfig(task.Config); err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		}
+	}
+	if task.TaskType == storage.TaskTypeBackup {
+		if err := scheduler.ValidateBackupConfig(task.Config); err != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, err)
 		}
 	}
