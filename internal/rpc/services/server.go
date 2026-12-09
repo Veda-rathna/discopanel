@@ -112,6 +112,11 @@ func dbServerToProto(server *storage.Server) *v1.Server {
 		PlayerSample:    server.PlayerSample,
 		MaxPlayersSlp:   int32(server.MaxPlayersSLP),
 		Favicon:         server.Favicon,
+
+		// Modpack
+		ModpackId:         server.ModpackID,
+		ModpackVersionId:  server.ModpackVersionID,
+		ModpackAutoUpdate: !server.DisableModpackAutoUpdate,
 	}
 
 	// Apply overrides
@@ -318,6 +323,16 @@ func (s *ServerService) GetServer(ctx context.Context, req *connect.Request[v1.G
 		}
 	}
 
+	// Servers created before modpack tracking: detect the modpack from the container config
+	if server.ModpackID == "" && (server.ModLoader == storage.ModLoaderAutoCurseForge || server.ModLoader == storage.ModLoaderModrinth) {
+		if cfg, err := s.store.GetServerConfig(ctx, server.ID); err == nil {
+			if mp := s.findServerModpack(ctx, server, cfg); mp != nil {
+				server.ModpackID = mp.ID
+				server.ModpackVersionID = currentModpackVersion(server, cfg)
+			}
+		}
+	}
+
 	// Update status from Docker
 	if server.ContainerID != "" {
 		status, err := s.docker.GetContainerStatus(ctx, server.ContainerID)
@@ -362,15 +377,11 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 	modLoader := protoModLoaderToDB(msg.ModLoader)
 
 	// If modpack is selected, load it and derive settings
-	var modpackURL string
 	if msg.ModpackId != "" {
 		modpack, err := s.store.GetIndexedModpack(ctx, msg.ModpackId)
 		if err != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid modpack"))
 		}
-
-		// Set the modpack URL
-		modpackURL = modpack.WebsiteURL
 
 		// Override mod loader based on indexer
 		switch modpack.Indexer {
@@ -553,6 +564,16 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 		DockerOverrides: msg.DockerOverrides,
 	}
 
+	// Modpack tracking (auto-update defaults to on when not specified)
+	if msg.ModpackId != "" {
+		server.ModpackID = msg.ModpackId
+		server.DisableModpackAutoUpdate = msg.ModpackAutoUpdate != nil && !*msg.ModpackAutoUpdate
+		// Choosing a specific version means the modpack stays on it
+		if normalizeModpackVersion(msg.ModpackVersionId) != "" {
+			server.DisableModpackAutoUpdate = true
+		}
+	}
+
 	// Set defaults
 	if server.MaxPlayers == 0 {
 		server.MaxPlayers = 20
@@ -636,37 +657,20 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 					}
 				}
 			}
-		} else if modpackURL != "" && server.ModLoader == storage.ModLoaderAutoCurseForge {
-			// If version is pinned, append /files/<id>
-			if msg.ModpackVersionId != "" {
-				versionedURL := fmt.Sprintf("%s/files/%s", modpackURL, msg.ModpackVersionId)
-				serverConfig.CFPageURL = &versionedURL
-			} else {
-				serverConfig.CFPageURL = &modpackURL
-			}
-		} else if modpack != nil && modpack.Indexer == "modrinth" {
-			var projectSpec string
-			if msg.ModpackVersionId != "" && msg.ModpackVersionId != "latest" {
-				projectSpec = fmt.Sprintf("%s:%s", modpack.IndexerID, msg.ModpackVersionId)
-				s.log.Info("Using specific Modrinth version: %s", projectSpec)
-			} else {
-				projectSpec = modpack.IndexerID
-				s.log.Info("Using latest Modrinth version for project: %s", projectSpec)
-			}
-			serverConfig.ModrinthModpack = &projectSpec
-			downloadDeps := "required"
-			serverConfig.ModrinthDownloadDependencies = &downloadDeps
-
-			// Only set version type when using latest
-			if msg.ModpackVersionId == "" || msg.ModpackVersionId == "latest" {
-				versionType := "release"
-				serverConfig.ModrinthModpackVersionType = &versionType
-			}
+		} else if supportsModpackVersions(modpack) {
+			// Pick the version: an explicit choice, or (with auto-update off) the newest version, pinned
+			version := s.chooseModpackVersion(ctx, server, modpack, msg.ModpackVersionId, !server.DisableModpackAutoUpdate, false)
+			applyModpackConfig(server, serverConfig, modpack, version)
+			server.ModpackVersionID = version
+			s.log.Info("Configured modpack %s for server %s (version: %q, auto-update: %v)", modpack.ID, server.ID, version, !server.DisableModpackAutoUpdate)
 		}
 
 		// Update config with modpack settings
 		if err := s.store.UpdateServerConfig(ctx, serverConfig); err != nil {
 			s.log.Error("Failed to update server config with modpack settings: %v", err)
+		}
+		if err := s.store.UpdateServer(ctx, server); err != nil {
+			s.log.Error("Failed to save modpack version for server: %v", err)
 		}
 	}
 
@@ -882,53 +886,51 @@ func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v
 		needsRecreation = true
 	}
 
-	// Handle modpack version update
-	if msg.ModpackId != "" {
+	// Handle modpack version change (upgrade/downgrade) and auto-update setting
+	autoUpdateChanged := msg.ModpackAutoUpdate != nil && *msg.ModpackAutoUpdate == server.DisableModpackAutoUpdate
+	if msg.ModpackAutoUpdate != nil {
+		server.DisableModpackAutoUpdate = !*msg.ModpackAutoUpdate
+	}
+	if msg.ModpackId != "" || autoUpdateChanged {
 		serverConfig, err := s.store.GetServerConfig(ctx, server.ID)
 		if err != nil {
 			s.log.Error("Failed to get server config: %v", err)
-			serverConfig = s.store.CreateDefaultServerConfig(server.ID)
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to get server configuration"))
 		}
 
-		modpack, err := s.store.GetIndexedModpack(ctx, msg.ModpackId)
-		if err == nil {
-			modpackURL := modpack.WebsiteURL
-
-			switch modpack.Indexer {
-			case "fuego", "manual":
-				server.ModLoader = storage.ModLoaderAutoCurseForge
-				needsRecreation = true
-
-				if msg.ModpackVersionId != "" {
-					versionedURL := fmt.Sprintf("%s/files/%s", modpackURL, msg.ModpackVersionId)
-					serverConfig.CFPageURL = &versionedURL
-				} else {
-					serverConfig.CFPageURL = &modpackURL
-				}
-			case "modrinth":
-				server.ModLoader = storage.ModLoaderModrinth
-				needsRecreation = true
-
-				var projectSpec string
-				if msg.ModpackVersionId != "" && msg.ModpackVersionId != "latest" {
-					projectSpec = fmt.Sprintf("%s:%s", modpack.IndexerID, msg.ModpackVersionId)
-				} else {
-					projectSpec = modpack.IndexerID
-				}
-				serverConfig.ModrinthModpack = &projectSpec
-
-				downloadDeps := "required"
-				serverConfig.ModrinthDownloadDependencies = &downloadDeps
-
-				if msg.ModpackVersionId == "" || msg.ModpackVersionId == "latest" {
-					versionType := "release"
-					serverConfig.ModrinthModpackVersionType = &versionType
-				}
+		var modpack *storage.IndexedModpack
+		requestedVersion := ""
+		preferInstalled := false
+		if msg.ModpackId != "" {
+			modpack, err = s.store.GetIndexedModpack(ctx, msg.ModpackId)
+			if err != nil || modpack == nil {
+				return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid modpack"))
 			}
+			if !supportsModpackVersions(modpack) {
+				return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("manually uploaded modpacks have a single version and cannot be changed"))
+			}
+			requestedVersion = normalizeModpackVersion(msg.ModpackVersionId)
+			// Choosing a specific version means the modpack stays on it
+			if requestedVersion != "" {
+				server.DisableModpackAutoUpdate = true
+			}
+		} else {
+			// Only the auto-update switch changed: freeze on the installed version, or go back to latest
+			modpack = s.findServerModpack(ctx, server, serverConfig)
+			preferInstalled = true
+		}
 
+		if supportsModpackVersions(modpack) {
+			version := s.chooseModpackVersion(ctx, server, modpack, requestedVersion, !server.DisableModpackAutoUpdate, preferInstalled)
+			applyModpackConfig(server, serverConfig, modpack, version)
+			server.ModpackID = modpack.ID
+			server.ModpackVersionID = version
 			if err := s.store.UpdateServerConfig(ctx, serverConfig); err != nil {
 				s.log.Error("Failed to update server config with modpack settings: %v", err)
+				return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to save modpack settings"))
 			}
+			s.log.Info("Server %s modpack %s set to version %q (auto-update: %v)", server.ID, modpack.ID, version, !server.DisableModpackAutoUpdate)
+			needsRecreation = true
 		}
 	}
 
@@ -1042,6 +1044,9 @@ func (s *ServerService) StartServer(ctx context.Context, req *connect.Request[v1
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("server not found"))
 	}
+
+	// Keep a modpack with auto-update off on its installed version
+	s.applyModpackPinBeforeStart(ctx, server)
 
 	// If container doesn't exist, create it first
 	if server.ContainerID == "" {
@@ -1206,6 +1211,9 @@ func (s *ServerService) RestartServer(ctx context.Context, req *connect.Request[
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("server not found"))
 	}
+
+	// Keep a modpack with auto-update off on its installed version
+	s.applyModpackPinBeforeStart(ctx, server)
 
 	// If container doesn't exist, create it and start it
 	if server.ContainerID == "" {

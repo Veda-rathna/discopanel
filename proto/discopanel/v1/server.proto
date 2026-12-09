@@ -124,6 +124,8 @@ message CreateServerRequest {
   bool use_base_url = 16;
   repeated AdditionalPort additional_ports = 17;
   DockerOverrides docker_overrides = 18;
+  // Upgrade the modpack to its newest version on every restart (default true)
+  optional bool modpack_auto_update = 19;
 }
 
 // Created server instance
@@ -149,6 +151,8 @@ message UpdateServerRequest {
   string modpack_version_id = 14;
   repeated AdditionalPort additional_ports = 15;
   DockerOverrides docker_overrides = 16;
+  // Upgrade the modpack to its newest version on every restart
+  optional bool modpack_auto_update = 17;
 }
 
 // Updated server instance

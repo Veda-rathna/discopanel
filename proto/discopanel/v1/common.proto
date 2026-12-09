@@ -102,6 +102,11 @@ message Server {
   repeated string player_sample = 36;
   int32 max_players_slp = 37;
   string favicon = 38; // Base64 PNG
+
+  // Modpack
+  string modpack_id = 40; // Indexed modpack ID (empty if the server is not modpack based)
+  string modpack_version_id = 41; // Pinned modpack version/file ID (empty = latest)
+  bool modpack_auto_update = 42; // Whether the modpack upgrades to the newest version on restart
 }
 
 // Extra port mapping for container

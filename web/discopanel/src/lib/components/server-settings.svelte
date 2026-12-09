@@ -28,6 +28,7 @@
 	import AdditionalPortsEditor from '$lib/components/additional-ports-editor.svelte';
 	import { getUniqueDockerImages } from '$lib/utils';
 	import DockerOverridesEditor from '$lib/components/docker-overrides-editor.svelte';
+	import ServerModpackSettings from '$lib/components/server-modpack-settings.svelte';
 	import { enumToString } from '$lib/utils';
 
 	interface Props {
@@ -204,6 +205,8 @@
 			</AlertDescription>
 		</Alert>
 	{/if}
+
+	<ServerModpackSettings {server} {onUpdate} />
 
 	<div class="grid gap-6 md:grid-cols-2">
 		<div class="space-y-2">

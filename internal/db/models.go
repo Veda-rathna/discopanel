@@ -95,6 +95,11 @@ type Server struct {
 	AdditionalPorts []*v1.AdditionalPort `json:"additional_ports" gorm:"column:additional_ports;serializer:json"`           // Additional port configurations
 	DockerOverrides *v1.DockerOverrides  `json:"docker_overrides" gorm:"column:docker_overrides;type:text;serializer:json"` // Docker container overrides
 
+	// Modpack tracking
+	ModpackID                string `json:"modpack_id" gorm:"column:modpack_id"`                                                 // Indexed modpack ID this server was created from (empty if none)
+	ModpackVersionID         string `json:"modpack_version_id" gorm:"column:modpack_version_id"`                                 // Pinned modpack version/file ID (empty = latest)
+	DisableModpackAutoUpdate bool   `json:"disable_modpack_auto_update" gorm:"default:false;column:disable_modpack_auto_update"` // Keep the modpack on its installed version instead of upgrading on restart
+
 	// Runtime stats (not persisted to DB)
 	MemoryUsage   float64 `json:"memory_usage" gorm:"-"`   // Current memory usage in MB
 	CPUPercent    float64 `json:"cpu_percent" gorm:"-"`    // Current CPU usage percentage

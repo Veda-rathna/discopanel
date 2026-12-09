@@ -58,6 +58,7 @@
 	let modpackVersions = $state<Version[]>([]);
 	let selectedVersionId = $state<string>('');
 	let loadingModpackVersions = $state(false);
+	let modpackAutoUpdate = $state(true);
 
 	let formData = $state<CreateServerRequest>(
 		create(CreateServerRequestSchema, {
@@ -228,6 +229,7 @@
 		selectedModpack = null;
 		modpackVersions = [];
 		selectedVersionId = '';
+		modpackAutoUpdate = true;
 		formData.modLoader = 0; // VANILLA
 		formData.mcVersion = latestVersion || '';
 		formData.dockerImage = '';
@@ -285,18 +287,14 @@
 
 		loading = true;
 		try {
-			// Add modpack ID and version to the request if selected
-			// For Modrinth, we need to send versionNumber instead of ID for better compatibility
-			const selectedVersion = modpackVersions.find((v) => v.id === selectedVersionId);
-			const versionToSend =
-				selectedModpack?.indexer === 'modrinth' && selectedVersion?.versionNumber
-					? selectedVersion.versionNumber
-					: selectedVersionId;
-
+			// Add modpack ID and version to the request if selected.
+			// The version ID works for both CurseForge (file ID) and Modrinth (version ID).
 			const createRequest = {
 				...formData,
 				modpackId: selectedModpack?.id || '',
-				modpackVersionId: versionToSend || '',
+				modpackVersionId: selectedVersionId || '',
+				// A specific version is always kept; otherwise follow the switch
+				modpackAutoUpdate: selectedModpack ? !selectedVersionId && modpackAutoUpdate : undefined,
 				// When using proxy with hostname, set port to 0 to indicate proxy usage
 				port: useProxyMode ? 0 : formData.port
 			};
@@ -436,7 +434,10 @@
 														<Select
 															type="single"
 															value={selectedVersionId}
-															onValueChange={(v) => (selectedVersionId = v || '')}
+															onValueChange={(v) => {
+																selectedVersionId = v || '';
+																if (selectedVersionId) modpackAutoUpdate = false;
+															}}
 															disabled={loading || loadingModpackVersions}
 														>
 															<SelectTrigger id="modpack_version" class="mt-1 h-8">
@@ -469,7 +470,30 @@
 															</SelectContent>
 														</Select>
 													</div>
-												{:else if loadingModpackVersions}
+												{/if}
+												{#if selectedModpack.indexer !== 'manual' && !loadingModpackVersions}
+													<div class="mt-3 flex items-center justify-between gap-4">
+														<div class="space-y-0.5">
+															<Label for="modpack_auto_update" class="text-xs font-medium"
+																>Auto-update modpack</Label
+															>
+															<p class="text-xs text-muted-foreground">
+																{selectedVersionId
+																	? 'A specific version is selected, so the modpack stays on it.'
+																	: modpackAutoUpdate
+																		? 'Upgrades to the newest version every time the server starts.'
+																		: 'Installs the newest version now, then stays on it.'}
+															</p>
+														</div>
+														<Switch
+															id="modpack_auto_update"
+															checked={!selectedVersionId && modpackAutoUpdate}
+															disabled={loading || !!selectedVersionId}
+															onCheckedChange={(checked) => (modpackAutoUpdate = checked)}
+														/>
+													</div>
+												{/if}
+												{#if loadingModpackVersions}
 													<div class="mt-3 text-xs text-muted-foreground">
 														<Loader2 class="mr-1 inline h-3 w-3 animate-spin" />
 														Loading versions...
