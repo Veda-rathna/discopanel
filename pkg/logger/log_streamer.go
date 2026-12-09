@@ -34,6 +34,46 @@ type LogStreamer struct {
 	maxEntries  int
 	subscribers map[string]map[chan *v1.LogEntry]bool // containerID -> set of subscriber channels
 	subMu       sync.RWMutex                          // mutex for subscribers
+	lineHooks   []LineHook
+	hookMu      sync.RWMutex
+}
+
+// LineHook is called for every new console line a container prints after streaming started.
+// Lines replayed from the container's log history are not passed to hooks, so a hook never
+// sees the same line twice across stream restarts. Hooks run on the streaming goroutine and
+// must return quickly.
+type LineHook func(containerID, line string)
+
+// AddLineHook registers a hook that receives live console lines from every streamed container
+func (ls *LogStreamer) AddLineHook(hook LineHook) {
+	if hook == nil {
+		return
+	}
+	ls.hookMu.Lock()
+	ls.lineHooks = append(ls.lineHooks, hook)
+	ls.hookMu.Unlock()
+}
+
+func (ls *LogStreamer) runLineHooks(containerID, line string) {
+	ls.hookMu.RLock()
+	hooks := ls.lineHooks
+	ls.hookMu.RUnlock()
+	for _, hook := range hooks {
+		hook(containerID, line)
+	}
+}
+
+// splitDockerTimestamp separates the RFC3339Nano prefix Docker adds when Timestamps is enabled
+func splitDockerTimestamp(line string) (time.Time, string, bool) {
+	idx := strings.IndexByte(line, ' ')
+	if idx <= 0 {
+		return time.Time{}, line, false
+	}
+	ts, err := time.Parse(time.RFC3339Nano, line[:idx])
+	if err != nil {
+		return time.Time{}, line, false
+	}
+	return ts, line[idx+1:], true
 }
 
 // NewLogStreamer creates a new log streamer
@@ -109,7 +149,7 @@ func (ls *LogStreamer) streamLogs(ctx context.Context, stream *ContainerLogStrea
 		ShowStdout: true,
 		ShowStderr: true,
 		Follow:     true,
-		Timestamps: false,
+		Timestamps: true,  // stripped below; used to tell replayed history apart from live lines
 		Tail:       "100", // Start with last 100 lines
 	}
 
@@ -141,12 +181,20 @@ func (ls *LogStreamer) streamLogs(ctx context.Context, stream *ContainerLogStrea
 	scanner := bufio.NewScanner(logReader)
 	scanner.Buffer(make([]byte, 1024*1024), 1024*1024) // 1MB buffer for long lines
 
+	// Lines older than this were replayed from history (the initial tail), not printed live.
+	// A small allowance covers clock skew between the Docker daemon and this process.
+	liveSince := time.Now().Add(-2 * time.Second)
+
 	for scanner.Scan() {
 		select {
 		case <-ctx.Done():
 			return
 		default:
 			line := scanner.Text()
+			lineTime, rest, hasTS := splitDockerTimestamp(line)
+			if hasTS {
+				line = rest
+			}
 			// Split on \r carriage return and take last chunk
 			if strings.Contains(line, "\r") {
 				parts := strings.Split(line, "\r")
@@ -179,6 +227,10 @@ func (ls *LogStreamer) streamLogs(ctx context.Context, stream *ContainerLogStrea
 
 				// Broadcast to subscribers
 				ls.broadcast(stream.containerID, entry)
+
+				if hasTS && !lineTime.Before(liveSince) {
+					ls.runLineHooks(stream.containerID, line)
+				}
 			}
 		}
 	}

@@ -45,6 +45,13 @@ type Scheduler struct {
 	// Cron parser
 	cronParser cron.Parser
 
+	// Backups: one at a time per server (serverID -> *sync.Mutex)
+	backupLocks sync.Map
+
+	// In-game backup command cooldowns (taskID -> last run)
+	ingameLastRun map[string]time.Time
+	ingameMu      sync.Mutex
+
 	// Stats
 	lastCheck time.Time
 	nextCheck time.Time
@@ -79,6 +86,7 @@ func NewScheduler(store *storage.Store, docker *docker.Client, sender *command.S
 		checkInterval:     cfg.CheckInterval,
 		stopChan:          make(chan struct{}),
 		runningExecutions: make(map[string]context.CancelFunc),
+		ingameLastRun:     make(map[string]time.Time),
 		runningTasks:      make(map[string]bool),
 		cronParser:        cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow),
 	}
