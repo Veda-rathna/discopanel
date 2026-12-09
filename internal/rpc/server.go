@@ -85,6 +85,10 @@ func NewServer(store *storage.Store, docker *docker.Client, sender *command.Send
 	// Initialize log streamer
 	logStreamer := logger.NewLogStreamer(docker.GetDockerClient(), log, 10000)
 	docker.SetLogStreamer(logStreamer)
+	if sched != nil {
+		// Lets players start backups from inside the game ("/backup" or "!backup")
+		logStreamer.AddLineHook(sched.HandleConsoleLine)
+	}
 
 	// Initialize upload manager
 	uploadTTL := time.Duration(cfg.Upload.SessionTTL) * time.Minute
