@@ -54,11 +54,17 @@ func (f *FuegoIndexer) SearchModpacks(ctx context.Context, query string, gameVer
 		modLoaderType = ModLoaderQuilt
 	}
 
-	// Calculate page index from offset
-	pageIndex := offset / limit
+	// CurseForge's "index" parameter is an item offset, not a page number,
+	// and pageSize must be between 1 and 50.
+	if limit <= 0 || limit > 50 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
 
 	// Search using Fuego API
-	resp, err := f.client.SearchModpacks(ctx, query, gameVersion, modLoaderType, pageIndex, limit)
+	resp, err := f.client.SearchModpacks(ctx, query, gameVersion, modLoaderType, offset, limit)
 	if err != nil {
 		return nil, err
 	}

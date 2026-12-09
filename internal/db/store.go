@@ -2,6 +2,9 @@ package db
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -142,8 +145,9 @@ func (s *Store) GetServerConfig(ctx context.Context, serverID string) (*ServerCo
 	var config ServerConfig
 	err := s.db.WithContext(ctx).Where("server_id = ?", serverID).First(&config).Error
 	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return nil, fmt.Errorf("server config not found")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// Wrap so callers can still detect the not-found case with errors.Is
+			return nil, fmt.Errorf("server config not found: %w", err)
 		}
 		return nil, err
 	}
@@ -194,7 +198,7 @@ func (s *Store) SyncServerConfigWithServer(ctx context.Context, server *Server) 
 	// Get or create config
 	config, err := s.GetServerConfig(ctx, server.ID)
 	if err != nil {
-		if err.Error() == "server config not found" {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			config = s.CreateDefaultServerConfig(server.ID)
 		} else {
 			return err
@@ -217,9 +221,15 @@ func (s *Store) CreateDefaultServerConfig(serverID string) *ServerConfig {
 	intPtr := func(i int) *int { return &i }
 
 	// Start with basic defaults
+	// Random per-server RCON password. It used to be derived from the server ID,
+	// which is visible to every panel user, so anyone could guess it.
 	rconPassword := "discopanel_default"
-	if serverID != "" && len(serverID) >= 8 {
-		rconPassword = fmt.Sprintf("discopanel_%s", serverID[:8])
+	if b := make([]byte, 16); serverID != "" {
+		if _, err := cryptorand.Read(b); err == nil {
+			rconPassword = "discopanel_" + hex.EncodeToString(b)
+		} else if len(serverID) >= 8 {
+			rconPassword = fmt.Sprintf("discopanel_%s", serverID[:8])
+		}
 	}
 
 	config := &ServerConfig{

@@ -172,6 +172,11 @@ func (m *Manager) WriteChunk(sessionID string, chunkIndex int32, data []byte) (c
 	// Calculate offset for this chunk
 	offset := int64(chunkIndex) * int64(session.ChunkSize)
 
+	// Reject chunks that would overrun their slot or the declared file size
+	if int64(len(data)) > int64(session.ChunkSize) || offset+int64(len(data)) > session.TotalSize {
+		return false, ErrInvalidChunk
+	}
+
 	// Write data at offset
 	_, err = session.file.WriteAt(data, offset)
 	if err != nil {
@@ -217,7 +222,14 @@ func (m *Manager) WriteStream(sessionID string, r io.Reader, offset int64) (byte
 		session.mu.Unlock()
 		return 0, false, errors.New("session file not open")
 	}
+	totalSize := session.TotalSize
 	session.mu.Unlock()
+
+	if offset > totalSize {
+		return 0, false, fmt.Errorf("offset %d beyond file size %d", offset, totalSize)
+	}
+	// Never write past the size declared when the session was created
+	r = io.LimitReader(r, totalSize-offset)
 
 	buf := make([]byte, 256*1024) // 256KB read buffer
 	pos := offset

@@ -151,7 +151,7 @@ func ExtractArchive(ctx context.Context, archivePath string, destPath string, co
 		targetPath := filepath.Join(destPath, f.NameInArchive)
 
 		// No sneaky traversals
-		if !strings.HasPrefix(filepath.Clean(targetPath), filepath.Clean(destPath)) {
+		if !IsWithinDir(destPath, targetPath) {
 			return fmt.Errorf("illegal file path in archive: %s", f.NameInArchive)
 		}
 
@@ -422,4 +422,14 @@ func CopyFile(src, dst string) error {
 	}
 
 	return dstFile.Sync()
+}
+
+// IsWithinDir reports whether target resolves to base itself or a path inside it.
+// Unlike a plain string prefix check, "/data/server1" does not contain "/data/server10".
+func IsWithinDir(base, target string) bool {
+	rel, err := filepath.Rel(filepath.Clean(base), filepath.Clean(target))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }

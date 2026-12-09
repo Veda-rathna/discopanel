@@ -272,22 +272,72 @@ func GetJavaVersion(mcVersion string) (string, error) {
 }
 
 func FindMostRecentMinecraftVersion(versions []string) string {
-	for i := len(versions) - 1; i >= 0; i-- {
-		hasLetter := false
-		for _, ch := range versions[i] {
-			if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
-				hasLetter = true
-				break
-			}
+	// Pick the highest numeric version (e.g. "1.20.1" over "1.19.2"). Indexers
+	// (CurseForge in particular) mix in loader/environment names like "Forge" or
+	// "Server" and do not return versions in any guaranteed order, so taking
+	// the last numeric entry could select an older Minecraft version.
+	best := ""
+	var bestParts []int
+	for _, v := range versions {
+		parts, ok := parseNumericVersion(v)
+		if !ok {
+			continue
 		}
-		if !hasLetter {
-			return versions[i]
+		if best == "" || compareVersionParts(parts, bestParts) > 0 {
+			best, bestParts = v, parts
 		}
+	}
+	if best != "" {
+		return best
 	}
 	if len(versions) > 0 {
 		return versions[len(versions)-1] // Return last because we don't have a choice now
 	}
 	return ""
+}
+
+// parseNumericVersion parses dotted numeric versions like "1.20.1".
+func parseNumericVersion(v string) ([]int, bool) {
+	if v == "" {
+		return nil, false
+	}
+	var parts []int
+	n, digits := 0, 0
+	for _, ch := range v {
+		switch {
+		case ch >= '0' && ch <= '9':
+			n = n*10 + int(ch-'0')
+			digits++
+		case ch == '.' && digits > 0:
+			parts = append(parts, n)
+			n, digits = 0, 0
+		default:
+			return nil, false
+		}
+	}
+	if digits == 0 {
+		return nil, false
+	}
+	return append(parts, n), true
+}
+
+func compareVersionParts(a, b []int) int {
+	for i := 0; i < len(a) || i < len(b); i++ {
+		var x, y int
+		if i < len(a) {
+			x = a[i]
+		}
+		if i < len(b) {
+			y = b[i]
+		}
+		if x != y {
+			if x > y {
+				return 1
+			}
+			return -1
+		}
+	}
+	return 0
 }
 
 const (

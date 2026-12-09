@@ -343,7 +343,10 @@ func readString(r io.Reader) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if length < 0 || length > 32767 {
+	// The protocol caps strings at 32767 UTF-16 units, which can be up to ~128KB
+	// of UTF-8. Status JSON from modded servers (favicon + mod list) easily
+	// exceeds 32767 bytes, so bound by the packet size limit instead.
+	if length < 0 || length > 1024*1024 {
 		return "", fmt.Errorf("string length out of bounds: %d", length)
 	}
 	data := make([]byte, length)
