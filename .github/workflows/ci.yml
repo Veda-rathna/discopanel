@@ -1,0 +1,112 @@
+name: CI
+
+# Checks every push and pull request. Nothing here publishes images or
+# artifacts outside the run.
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['**']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Go + frontend checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/discopanel/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: web/discopanel
+        run: npm ci --no-audit --no-fund
+
+      # Generated code is not committed; this also proves generation works
+      # with the pinned plugins (scripts/proto-tools.conf).
+      - name: Generate protobuf code
+        run: sh scripts/gen-proto.sh
+
+      - name: Go formatting
+        run: |
+          unformatted=$(gofmt -l $(git ls-files '*.go'))
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"; echo "$unformatted"; exit 1
+          fi
+
+      - name: Frontend production build
+        working-directory: web/discopanel
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: npm run build
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test (race detector)
+        run: go test -race -count=1 ./...
+
+      - name: Frontend type check
+        working-directory: web/discopanel
+        run: npm run check
+
+      - name: Frontend lint
+        working-directory: web/discopanel
+        run: npm run lint
+
+      - name: Go vulnerability scan
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+      - name: npm audit (runtime dependencies)
+        working-directory: web/discopanel
+        run: npm audit --omit=dev --audit-level=high
+
+  docker:
+    name: Docker image (linux/amd64) + startup smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build --platform linux/amd64 -f docker/Dockerfile.discopanel -t discopanel-ci:test .
+
+      - name: Start with an empty data directory and check health
+        run: |
+          mkdir -p "$RUNNER_TEMP/dp/data" "$RUNNER_TEMP/dp/backups" "$RUNNER_TEMP/dp/tmp"
+          docker run -d --name dp-smoke -p 18080:8080 \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$RUNNER_TEMP/dp/data:/app/data" \
+            -v "$RUNNER_TEMP/dp/backups:/app/backups" \
+            -v "$RUNNER_TEMP/dp/tmp:/app/tmp" \
+            discopanel-ci:test
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18080/api/v1/health; then echo; break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:18080/api/v1/health | grep -q '"database":"ok"'
+          curl -fsS http://127.0.0.1:18080/ | grep -qi '<html'
+          test -f "$RUNNER_TEMP/dp/data/discopanel.db"
+
+      - name: Container logs
+        if: always()
+        run: docker logs dp-smoke || true

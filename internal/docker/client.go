@@ -73,23 +73,77 @@ type dockerImagesCache struct {
 
 var dockerCache = &dockerImagesCache{}
 
-// Converts a container-internal path to a host path.
-// When DISCOPANEL_HOST_DATA_PATH is not set (running on host), it returns the path unchanged.
+// pathMapping describes how paths seen by DiscoPanel map to paths seen by the
+// Docker daemon. It is configured once at startup via ConfigurePathMapping.
+var pathMapping struct {
+	mu           sync.RWMutex
+	panelDataDir string // data dir as DiscoPanel sees it (inside its container)
+	hostDataPath string // the same directory as the Docker host sees it
+}
+
+// ConfigurePathMapping sets the panel-to-host data path mapping used for bind
+// mounts. panelDataDir is the data directory as DiscoPanel sees it;
+// hostDataPath is the same directory on the Docker host (empty = identical).
+//
+// For backward compatibility the DISCOPANEL_DATA_DIR environment variable, when
+// set, overrides panelDataDir for translation purposes (older releases read it
+// directly). It returns a warning message when the two disagree.
+func ConfigurePathMapping(panelDataDir, hostDataPath string) (warning string) {
+	if envDir := os.Getenv("DISCOPANEL_DATA_DIR"); envDir != "" {
+		if abs, err := filepath.Abs(envDir); err == nil {
+			envDir = abs
+		}
+		if hostDataPath != "" && filepath.Clean(envDir) != filepath.Clean(panelDataDir) {
+			warning = fmt.Sprintf("DISCOPANEL_DATA_DIR=%s differs from storage.data_dir=%s; using DISCOPANEL_DATA_DIR for host path translation", envDir, panelDataDir)
+		}
+		panelDataDir = envDir
+	}
+	pathMapping.mu.Lock()
+	defer pathMapping.mu.Unlock()
+	pathMapping.panelDataDir = filepath.Clean(panelDataDir)
+	pathMapping.hostDataPath = hostDataPath
+	return warning
+}
+
+// TranslateToHostPath converts a path as seen by DiscoPanel into the path the
+// Docker daemon must use for a bind mount. When no host data path is
+// configured (DiscoPanel runs on the host, or the data directory is mounted at
+// the same path in its container) the path is returned unchanged.
+//
+// ok is false when a host data path IS configured but the path lies outside
+// the panel data directory, i.e. the daemon cannot see the same files.
 func TranslateToHostPath(path string) string {
-	hostDataPath := os.Getenv("DISCOPANEL_HOST_DATA_PATH")
-	if hostDataPath == "" {
-		return path
+	p, _ := translateToHostPath(path)
+	return p
+}
+
+func translateToHostPath(path string) (string, bool) {
+	pathMapping.mu.RLock()
+	panelDir, hostDir := pathMapping.panelDataDir, pathMapping.hostDataPath
+	pathMapping.mu.RUnlock()
+
+	if hostDir == "" {
+		// Legacy behaviour: honour the env var if ConfigurePathMapping was never called.
+		hostDir = os.Getenv("DISCOPANEL_HOST_DATA_PATH")
+		if hostDir == "" {
+			return path, true
+		}
+		if panelDir == "" {
+			panelDir = os.Getenv("DISCOPANEL_DATA_DIR")
+			if panelDir == "" {
+				panelDir = "/app/data"
+			}
+		}
 	}
-	containerDataDir := os.Getenv("DISCOPANEL_DATA_DIR")
-	if containerDataDir == "" {
-		containerDataDir = "/app/data"
+	relPath, err := filepath.Rel(panelDir, path)
+	if err != nil || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
+		return path, false
 	}
-	relPath, err := filepath.Rel(containerDataDir, path)
-	if err != nil || strings.HasPrefix(relPath, "..") {
-		// Path is not under the container data dir, return as-is
-		return path
+	if relPath == "." {
+		return strings.TrimRight(hostDir, "/"), true
 	}
-	return filepath.Join(hostDataPath, relPath)
+	// The Docker host is Linux: always build the host path with forward slashes.
+	return strings.TrimRight(hostDir, "/") + "/" + filepath.ToSlash(relPath), true
 }
 
 // Fetches the docker images manifest from itzg
@@ -181,6 +235,21 @@ type ClientConfig struct {
 	RegistryURL string
 	DNS         string
 	Labels      map[string]string
+	// StopTimeout is the graceful stop period in seconds before Docker sends
+	// SIGKILL. Defaults to DefaultStopTimeout when zero.
+	StopTimeout int
+}
+
+// DefaultStopTimeout is the graceful stop period used when none is configured.
+// The itzg/minecraft-server image waits up to STOP_DURATION (default 60s) for
+// the server to save and exit, so Docker must wait longer than that.
+const DefaultStopTimeout = 120
+
+func (c *Client) stopTimeout() int {
+	if c.config.StopTimeout > 0 {
+		return c.config.StopTimeout
+	}
+	return DefaultStopTimeout
 }
 
 type ContainerLogStreamer interface {
@@ -432,10 +501,16 @@ func (c *Client) CreateContainer(ctx context.Context, server *models.Server, ser
 	}
 
 	// Handle path translation when DiscoPanel runs in a container
-	dataPath := TranslateToHostPath(server.DataPath)
+	if server.DataPath == "" {
+		return "", fmt.Errorf("server %s has no data path configured", server.ID)
+	}
+	dataPath, translated := translateToHostPath(server.DataPath)
+	if !translated {
+		c.log.Warn("Server %s data path %s is outside the panel data directory; the Docker host may not see the same files (check storage.data_dir / DISCOPANEL_HOST_DATA_PATH)", server.ID, server.DataPath)
+	}
 
-	if err := os.MkdirAll(server.DataPath, 0755); err != nil {
-		return "", fmt.Errorf("failed to create server data directory: %w", err)
+	if err := ensureServerDataDir(server); err != nil {
+		return "", err
 	}
 
 	config := &container.Config{
@@ -491,15 +566,63 @@ func (c *Client) CreateContainer(ctx context.Context, server *models.Server, ser
 		}
 	}
 
-	resp, err := c.docker.ContainerCreate(
-		ctx, config, hostConfig, networkConfig, nil,
-		fmt.Sprintf("discopanel-server-%s", server.ID),
-	)
+	containerName := fmt.Sprintf("discopanel-server-%s", server.ID)
+	resp, err := c.docker.ContainerCreate(ctx, config, hostConfig, networkConfig, nil, containerName)
+	if err != nil && errdefs.IsConflict(err) {
+		// A container with this server's name already exists (for example the
+		// database lost track of it after an interrupted recreate). Replace it
+		// only if it provably belongs to this server and is not running.
+		if rmErr := c.removeStaleServerContainer(ctx, containerName, server.ID); rmErr != nil {
+			return "", fmt.Errorf("failed to create container: %w (existing container: %v)", err, rmErr)
+		}
+		resp, err = c.docker.ContainerCreate(ctx, config, hostConfig, networkConfig, nil, containerName)
+	}
 	if err != nil {
 		return "", fmt.Errorf("failed to create container: %w", err)
 	}
 
 	return resp.ID, nil
+}
+
+// ensureServerDataDir makes sure the server's data directory exists before a
+// container is created. A server that has run before must already have its
+// directory: if it is missing (for example an unmounted disk or a wrong
+// DISCOPANEL_DATA_DIR) we refuse, rather than silently start the server with a
+// brand new empty world.
+func ensureServerDataDir(server *models.Server) error {
+	info, err := os.Stat(server.DataPath)
+	switch {
+	case err == nil && info.IsDir():
+		return nil
+	case err == nil:
+		return fmt.Errorf("server data path %s exists but is not a directory", server.DataPath)
+	case !os.IsNotExist(err):
+		return fmt.Errorf("cannot access server data directory %s: %w", server.DataPath, err)
+	}
+	if server.LastStarted != nil {
+		return fmt.Errorf("server data directory %s is missing although the server has run before; refusing to create a container with an empty world (check that the storage is mounted and storage.data_dir is correct)", server.DataPath)
+	}
+	if err := os.MkdirAll(server.DataPath, 0755); err != nil {
+		return fmt.Errorf("failed to create server data directory: %w", err)
+	}
+	return nil
+}
+
+// removeStaleServerContainer removes an existing container named name, but only
+// when its discopanel.server.id label matches serverID and it is not running.
+func (c *Client) removeStaleServerContainer(ctx context.Context, name, serverID string) error {
+	existing, err := c.docker.ContainerInspect(ctx, name)
+	if err != nil {
+		return err
+	}
+	if existing.Config == nil || existing.Config.Labels["discopanel.server.id"] != serverID {
+		return fmt.Errorf("container %s is not owned by server %s; not touching it", name, serverID)
+	}
+	if existing.State != nil && (existing.State.Running || existing.State.Restarting) {
+		return fmt.Errorf("container %s for this server is still running; stop it first", name)
+	}
+	c.log.Warn("Removing stale stopped container %s (%s) for server %s before recreating it", name, shortID(existing.ID), serverID)
+	return c.docker.ContainerRemove(ctx, existing.ID, container.RemoveOptions{})
 }
 
 func (c *Client) StartContainer(ctx context.Context, containerID string) error {
@@ -519,15 +642,26 @@ func (c *Client) StartContainer(ctx context.Context, containerID string) error {
 
 // StopContainer stops a container. Returns (containerFound, error).
 // If container doesn't exist, returns (false, nil) so caller can clean up stale references.
+//
+// The container gets the configured stop timeout (docker.stop_timeout) to shut
+// down cleanly; Docker only force-kills it after that. The operation is
+// detached from the caller's cancellation: an aborted HTTP request must not
+// interrupt a server halfway through saving its world.
 func (c *Client) StopContainer(ctx context.Context, containerID string) (bool, error) {
+	if containerID == "" {
+		return false, nil
+	}
+
 	// Stop log streaming before stopping container
 	if c.logStreamer != nil {
 		c.logStreamer.StopStreaming(containerID)
 	}
 
-	// First try graceful stop with a short timeout
-	timeout := 5 // seconds
-	err := c.docker.ContainerStop(ctx, containerID, container.StopOptions{
+	timeout := c.stopTimeout()
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(timeout+30)*time.Second)
+	defer cancel()
+
+	err := c.docker.ContainerStop(stopCtx, containerID, container.StopOptions{
 		Timeout: &timeout,
 	})
 
@@ -537,9 +671,10 @@ func (c *Client) StopContainer(ctx context.Context, containerID string) (bool, e
 			c.log.Debug("Container %s not found, treating as already stopped", containerID)
 			return false, nil
 		}
-		// If graceful stop fails, force kill the container
-		c.log.Warn("Graceful stop failed for container %s: %v, attempting force kill", containerID, err)
-		killErr := c.docker.ContainerKill(ctx, containerID, "KILL")
+		// Docker already escalates to SIGKILL after the timeout, so an error here
+		// means the daemon call itself failed. Try a direct kill as a last resort.
+		c.log.Warn("Graceful stop failed for container %s: %v, attempting force kill", shortID(containerID), err)
+		killErr := c.docker.ContainerKill(stopCtx, containerID, "KILL")
 		if killErr != nil {
 			// If container non-existent on kill
 			if errdefs.IsNotFound(killErr) {
@@ -550,6 +685,14 @@ func (c *Client) StopContainer(ctx context.Context, containerID string) (bool, e
 	}
 
 	return true, nil
+}
+
+// shortID returns the 12-character short form of a container ID for logs.
+func shortID(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
 }
 
 func (c *Client) RemoveContainer(ctx context.Context, containerID string) error {

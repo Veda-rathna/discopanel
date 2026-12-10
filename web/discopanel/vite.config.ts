@@ -1,6 +1,6 @@
 import tailwindcss from '@tailwindcss/vite';
 import { sveltekit } from '@sveltejs/kit/vite';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import { execSync } from 'child_process';
 import { readFileSync, existsSync } from 'fs';
 import { join } from 'path';
@@ -34,8 +34,34 @@ function getVersion() {
 	return 'dev'; // default
 }
 
+// Monaco and its web workers are browser-only and are loaded lazily through
+// src/lib/monaco/loader.ts. Without this stub the SSR build (which SvelteKit
+// always runs, even with `ssr = false`) bundles all Monaco workers a second
+// time, which roughly doubles build time and memory for no benefit.
+function monacoSsrStub(): Plugin {
+	const STUB_ID = '\0monaco-ssr-stub';
+	return {
+		name: 'discopanel:monaco-ssr-stub',
+		enforce: 'pre',
+		resolveId(id, importer, options) {
+			if (
+				options?.ssr &&
+				id === './setup' &&
+				importer?.replace(/\\/g, '/').endsWith('/lib/monaco/loader.ts')
+			) {
+				return STUB_ID;
+			}
+			return null;
+		},
+		load(id) {
+			if (id === STUB_ID) return 'export const monaco = undefined;';
+			return null;
+		}
+	};
+}
+
 export default defineConfig({
-	plugins: [tailwindcss(), sveltekit()],
+	plugins: [monacoSsrStub(), tailwindcss(), sveltekit()],
 	define: {
 		__APP_VERSION__: JSON.stringify(getVersion())
 	},

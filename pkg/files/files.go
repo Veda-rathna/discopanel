@@ -148,11 +148,10 @@ func ExtractArchive(ctx context.Context, archivePath string, destPath string, co
 	// Extract and walk while recursively extracting
 	filesExtracted := 0
 	err = extractor.Extract(ctx, stream, func(ctx context.Context, f archives.FileInfo) error {
-		// Build path
-		targetPath := filepath.Join(destPath, f.NameInArchive)
-
-		// No sneaky traversals
-		if !IsWithinDir(destPath, targetPath) {
+		// Build the target path, refusing anything that would land outside
+		// destPath, including via symlinks already present on disk.
+		targetPath, err := ResolveWithin(destPath, f.NameInArchive)
+		if err != nil {
 			return fmt.Errorf("illegal file path in archive: %s", f.NameInArchive)
 		}
 
@@ -160,13 +159,25 @@ func ExtractArchive(ctx context.Context, archivePath string, destPath string, co
 			return os.MkdirAll(targetPath, 0755)
 		}
 
+		// Only regular files are extracted. Symlinks, hard links, devices and
+		// FIFOs from an archive could be used to escape the destination or to
+		// overwrite other files later, so they are skipped.
+		if !f.Mode().IsRegular() {
+			return nil
+		}
+
 		// Make parent(s)
 		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
 			return fmt.Errorf("failed to create parent directory: %w", err)
 		}
 
-		// Create file
-		outFile, err := os.Create(targetPath)
+		// Permissions: keep the archive's rwx bits but never setuid/setgid/
+		// sticky, never world-writable, and always owner read/write.
+		perm := (f.Mode().Perm() &^ 0o002) | 0o600
+
+		// Create file (O_NOFOLLOW-like behaviour comes from ResolveWithin
+		// having rejected symlinked targets above)
+		outFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
 		if err != nil {
 			return fmt.Errorf("failed to create file %s: %w", targetPath, err)
 		}
@@ -179,15 +190,14 @@ func ExtractArchive(ctx context.Context, archivePath string, destPath string, co
 		}
 		defer rc.Close()
 
-		// Copy contents
+		// Copy contents (streamed; archives are never loaded into memory)
 		if _, err := io.Copy(outFile, rc); err != nil {
 			return fmt.Errorf("failed to extract file %s: %w", targetPath, err)
 		}
-
-		// Set file perms
-		if f.Mode() != 0 {
-			os.Chmod(targetPath, f.Mode())
+		if err := outFile.Close(); err != nil {
+			return fmt.Errorf("failed to write file %s: %w", targetPath, err)
 		}
+		_ = os.Chmod(targetPath, perm) // OpenFile's perm only applies to new files
 
 		filesExtracted++
 		if counter != nil {
@@ -480,4 +490,67 @@ func IsWithinDir(base, target string) bool {
 		return false
 	}
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// ErrOutsideBase is returned by ResolveWithin when a path escapes its base.
+var ErrOutsideBase = errors.New("path is outside the allowed directory")
+
+// ResolveWithin joins rel onto base and verifies that the result stays inside
+// base, both lexically and after resolving symbolic links.
+//
+// A lexical check alone is not enough: a symlink inside a server directory
+// (which the Minecraft container itself, a plugin or an extracted archive can
+// create) could point at /etc or at the panel database, and file operations
+// would then follow it outside the server directory. Every existing component
+// of the path, including the final one, is resolved; components that don't
+// exist yet are appended to the resolved prefix.
+//
+// It returns the lexical path (base joined with rel, cleaned), which callers
+// should use for the actual operation.
+func ResolveWithin(base, rel string) (string, error) {
+	base = filepath.Clean(base)
+	full := filepath.Join(base, rel)
+	if !IsWithinDir(base, full) {
+		return "", ErrOutsideBase
+	}
+
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		if os.IsNotExist(err) {
+			// Nothing exists yet, so nothing can be a symlink.
+			return full, nil
+		}
+		return "", err
+	}
+
+	// Find the deepest existing ancestor of full (full itself included).
+	existing := full
+	var missing []string
+	for {
+		if _, err := os.Lstat(existing); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(existing)
+		if parent == existing {
+			break
+		}
+		missing = append([]string{filepath.Base(existing)}, missing...)
+		existing = parent
+	}
+
+	resolved, err := filepath.EvalSymlinks(existing)
+	if err != nil {
+		if os.IsNotExist(err) {
+			// Dangling symlink: refuse, we can't know where it leads.
+			return "", ErrOutsideBase
+		}
+		return "", err
+	}
+	resolved = filepath.Join(append([]string{resolved}, missing...)...)
+	if !IsWithinDir(realBase, resolved) {
+		return "", ErrOutsideBase
+	}
+	return full, nil
 }

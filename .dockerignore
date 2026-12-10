@@ -432,3 +432,13 @@ FodyWeavers.xsd
 *.msix
 *.msm
 *.msp
+
+# Generated code and local build output: the image build regenerates these
+# itself, so stale copies from a developer machine must never leak in.
+pkg/proto/
+web/discopanel/src/lib/proto/
+web/discopanel/static/schemav1.yaml
+docs/discopanel/public/schemav1.yaml
+.tools/
+.git/
+dist/

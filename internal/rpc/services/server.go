@@ -29,6 +29,7 @@ import (
 	"github.com/nickheyer/discopanel/pkg/logger"
 	v1 "github.com/nickheyer/discopanel/pkg/proto/discopanel/v1"
 	"github.com/nickheyer/discopanel/pkg/proto/discopanel/v1/discopanelv1connect"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -47,11 +48,13 @@ type ServerService struct {
 	metricsCollector *metrics.Collector
 	moduleManager    *module.Manager
 	bus              *events.Bus
+	perms            PermissionChecker
 }
 
 // NewServerService creates a new server service
-func NewServerService(store *storage.Store, docker *docker.Client, sender *command.Sender, config *config.Config, proxy *proxy.Manager, logStreamer *logger.LogStreamer, metricsCollector *metrics.Collector, moduleManager *module.Manager, bus *events.Bus, log *logger.Logger) *ServerService {
+func NewServerService(store *storage.Store, docker *docker.Client, sender *command.Sender, config *config.Config, proxy *proxy.Manager, logStreamer *logger.LogStreamer, metricsCollector *metrics.Collector, moduleManager *module.Manager, bus *events.Bus, perms PermissionChecker, log *logger.Logger) *ServerService {
 	return &ServerService{
+		perms:            perms,
 		store:            store,
 		docker:           docker,
 		sender:           sender,
@@ -537,6 +540,17 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 		})
 	}
 
+	if err := requireDockerOverridePermission(ctx, s.perms, nil, msg.DockerOverrides); err != nil {
+		return nil, err
+	}
+	if msg.DockerOverrides != nil {
+		for key := range msg.DockerOverrides.Labels {
+			if strings.HasPrefix(key, "discopanel.") {
+				return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("docker label keys cannot start with 'discopanel.', namespace reserved for internal management"))
+			}
+		}
+	}
+
 	// Create server object
 	serverUUID := uuid.New().String()
 	serverDataDir := fmt.Sprintf("%s_%s", files.SanitizePathName(msg.Name), serverUUID)
@@ -741,6 +755,12 @@ func (s *ServerService) CreateServer(ctx context.Context, req *connect.Request[v
 func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v1.UpdateServerRequest]) (*connect.Response[v1.UpdateServerResponse], error) {
 	msg := req.Msg
 
+	unlock, err := lockServer(ctx, msg.Id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	server, err := s.store.GetServer(ctx, msg.Id)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("server not found"))
@@ -880,8 +900,13 @@ func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v
 			}
 		}
 
-		server.DockerOverrides = msg.DockerOverrides
-		needsRecreation = true
+		if err := requireDockerOverridePermission(ctx, s.perms, server.DockerOverrides, msg.DockerOverrides); err != nil {
+			return nil, err
+		}
+		if !proto.Equal(server.DockerOverrides, msg.DockerOverrides) {
+			server.DockerOverrides = msg.DockerOverrides
+			needsRecreation = true
+		}
 	}
 
 	// Handle modpack version change (upgrade/downgrade) and auto-update setting
@@ -957,14 +982,14 @@ func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v
 				server.ContainerID = result.NewContainerID
 				server.Status = storage.StatusError
 			} else {
-				// Complete failure
+				// Complete failure. Keep the previous container ID: the old
+				// container may still exist and the next start self-heals.
 				server.Status = storage.StatusError
-				server.ContainerID = ""
 			}
 		} else {
 			server.ContainerID = result.NewContainerID
 			if result.WasRunning {
-				server.Status = storage.StatusRunning
+				server.Status = storage.StatusStarting
 			} else {
 				server.Status = storage.StatusStopped
 			}
@@ -983,6 +1008,12 @@ func (s *ServerService) UpdateServer(ctx context.Context, req *connect.Request[v
 
 // DeleteServer deletes a server
 func (s *ServerService) DeleteServer(ctx context.Context, req *connect.Request[v1.DeleteServerRequest]) (*connect.Response[v1.DeleteServerResponse], error) {
+	unlock, err := lockServer(ctx, req.Msg.Id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	server, err := s.store.GetServer(ctx, req.Msg.Id)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("server not found"))
@@ -1029,9 +1060,13 @@ func (s *ServerService) DeleteServer(ctx context.Context, req *connect.Request[v
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to delete server"))
 	}
 
-	// Delete data directory
-	if err := os.RemoveAll(server.DataPath); err != nil {
+	// Delete data directory, but only if it is safely inside <data_dir>/servers
+	if dataDir, err := safeServerDataDir(s.config.Storage.DataDir, server); err != nil {
+		s.log.Warn("Server %s (%s) removed from the panel, but its data was NOT deleted: %v", server.Name, server.ID, err)
+	} else if err := os.RemoveAll(dataDir); err != nil {
 		s.log.Error("Failed to delete server data: %v", err)
+	} else {
+		s.log.Info("Deleted server %s (%s) and its data directory %s", server.Name, server.ID, dataDir)
 	}
 
 	return connect.NewResponse(&v1.DeleteServerResponse{}), nil
@@ -1039,6 +1074,12 @@ func (s *ServerService) DeleteServer(ctx context.Context, req *connect.Request[v
 
 // StartServer starts a server
 func (s *ServerService) StartServer(ctx context.Context, req *connect.Request[v1.StartServerRequest]) (*connect.Response[v1.StartServerResponse], error) {
+	unlock, err := lockServer(ctx, req.Msg.Id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	server, err := s.store.GetServer(ctx, req.Msg.Id)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("server not found"))
@@ -1090,8 +1131,6 @@ func (s *ServerService) StartServer(ctx context.Context, req *connect.Request[v1
 			server.Status = storage.StatusError
 			if result != nil && result.NewContainerID != "" {
 				server.ContainerID = result.NewContainerID
-			} else {
-				server.ContainerID = ""
 			}
 			if updateErr := s.store.UpdateServer(ctx, server); updateErr != nil {
 				s.log.Error("Failed to update server after container recreation: %v", updateErr)
@@ -1137,6 +1176,12 @@ func (s *ServerService) StartServer(ctx context.Context, req *connect.Request[v1
 
 // StopServer stops a server
 func (s *ServerService) StopServer(ctx context.Context, req *connect.Request[v1.StopServerRequest]) (*connect.Response[v1.StopServerResponse], error) {
+	unlock, err := lockServer(ctx, req.Msg.Id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	server, err := s.store.GetServer(ctx, req.Msg.Id)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("server not found"))
@@ -1199,6 +1244,12 @@ func (s *ServerService) StopServer(ctx context.Context, req *connect.Request[v1.
 
 // RestartServer restarts a server
 func (s *ServerService) RestartServer(ctx context.Context, req *connect.Request[v1.RestartServerRequest]) (*connect.Response[v1.RestartServerResponse], error) {
+	unlock, err := lockServer(ctx, req.Msg.Id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	server, err := s.store.GetServer(ctx, req.Msg.Id)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("server not found"))
@@ -1310,6 +1361,12 @@ func (s *ServerService) RestartServer(ctx context.Context, req *connect.Request[
 
 // Destroys and recreates a server container from scratch - brute force reset
 func (s *ServerService) RecreateServer(ctx context.Context, req *connect.Request[v1.RecreateServerRequest]) (*connect.Response[v1.RecreateServerResponse], error) {
+	unlock, err := lockServer(ctx, req.Msg.Id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	server, err := s.store.GetServer(ctx, req.Msg.Id)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("server not found"))

@@ -435,3 +435,10 @@ tmp/
 dev/bug-analysis/
 .direnv/
 result
+
+# Pinned code generation tools (scripts/gen-proto.sh)
+.tools/
+
+# Database fixtures used by upgrade tests
+!internal/db/testdata/*.db
+dist/

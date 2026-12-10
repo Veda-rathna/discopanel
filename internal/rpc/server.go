@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -57,22 +58,24 @@ type Server struct {
 }
 
 // Creates new Connect RPC server
-func NewServer(store *storage.Store, docker *docker.Client, sender *command.Sender, cfg *config.Config, proxyManager *proxy.Manager, sched *scheduler.Scheduler, metricsCollector *metrics.Collector, moduleManager *module.Manager, bus *events.Bus, log *logger.Logger) *Server {
+//
+// Authentication and authorization fail CLOSED: if the RBAC enforcer or the
+// auth manager cannot be initialised, NewServer returns an error and the panel
+// refuses to start, instead of serving every API without permission checks.
+func NewServer(store *storage.Store, docker *docker.Client, sender *command.Sender, cfg *config.Config, proxyManager *proxy.Manager, sched *scheduler.Scheduler, metricsCollector *metrics.Collector, moduleManager *module.Manager, bus *events.Bus, log *logger.Logger) (*Server, error) {
 	// Initialize RBAC enforcer
 	enforcer, err := rbac.NewEnforcer(store.DB())
 	if err != nil {
-		log.Error("Failed to initialize RBAC enforcer: %v", err)
+		return nil, fmt.Errorf("failed to initialize RBAC enforcer: %w", err)
 	}
-	if enforcer != nil {
-		if err := enforcer.SeedDefaultPolicies(cfg.Auth.AnonymousAccess); err != nil {
-			log.Error("Failed to seed default policies: %v", err)
-		}
+	if err := enforcer.SeedDefaultPolicies(cfg.Auth.AnonymousAccess); err != nil {
+		return nil, fmt.Errorf("failed to seed default RBAC policies: %w", err)
 	}
 
 	// Initialize auth manager
 	authManager, err := auth.NewManager(store, enforcer, &cfg.Auth)
 	if err != nil {
-		log.Error("Failed to initialize auth manager: %v", err)
+		return nil, fmt.Errorf("failed to initialize auth manager: %w", err)
 	}
 
 	// Initialize OIDC handler
@@ -122,7 +125,7 @@ func NewServer(store *storage.Store, docker *docker.Client, sender *command.Send
 	}
 
 	s.setupHandler()
-	return s
+	return s, nil
 }
 
 // Setup all Connect RPC handlers
@@ -182,6 +185,21 @@ func (s *Server) setupHandler() {
 	mux.Handle("/api/v1/download/", handlers.NewDownloadStreamHandler(s.downloadManager, s.authManager, s.enforcer, s.log))
 
 	// Serve dynamic OpenAPI spec
+	// Unauthenticated health endpoint for container HEALTHCHECK / monitoring
+	mux.HandleFunc("/api/v1/health", handlers.NewHealthHandler(handlers.HealthChecks{
+		Database: func(ctx context.Context) error {
+			sqlDB, err := s.store.DB().DB()
+			if err != nil {
+				return err
+			}
+			return sqlDB.PingContext(ctx)
+		},
+		Docker: func(ctx context.Context) error {
+			_, err := s.docker.GetDockerClient().Ping(ctx)
+			return err
+		},
+	}))
+
 	mux.HandleFunc("/api/v1/openapi.yaml", handlers.NewOpenAPIHandler(s.log, s.authManager.IsAnyAuthEnabled))
 
 	// Serve frontend for non-RPC routes
@@ -201,7 +219,7 @@ func (s *Server) registerServices(mux *http.ServeMux, opts []connect.HandlerOpti
 	modService := services.NewModService(s.store, s.docker, s.uploadManager, s.log)
 	modpackService := services.NewModpackService(s.store, s.config, s.uploadManager, s.log)
 	proxyService := services.NewProxyService(s.store, s.docker, s.proxyManager, s.config, s.logStreamer, s.log)
-	serverService := services.NewServerService(s.store, s.docker, s.sender, s.config, s.proxyManager, s.logStreamer, s.metricsCollector, s.moduleManager, s.bus, s.log)
+	serverService := services.NewServerService(s.store, s.docker, s.sender, s.config, s.proxyManager, s.logStreamer, s.metricsCollector, s.moduleManager, s.bus, s.enforcer, s.log)
 	supportService := services.NewSupportService(s.store, s.docker, s.config, s.log)
 	taskService := services.NewTaskService(s.store, s.scheduler, s.log)
 	userService := services.NewUserService(s.store, s.authManager, s.log)
@@ -214,7 +232,7 @@ func (s *Server) registerServices(mux *http.ServeMux, opts []connect.HandlerOpti
 	mux.Handle(authPath, authHandler)
 
 	configPath, configHandler := discopanelv1connect.NewConfigServiceHandler(configService, opts...)
-	mux.Handle(configPath, configHandler)
+	mux.Handle(configPath, s.withLongWriteDeadline(configHandler))
 
 	filePath, fileHandler := discopanelv1connect.NewFileServiceHandler(fileService, opts...)
 	mux.Handle(filePath, fileHandler)
@@ -223,22 +241,22 @@ func (s *Server) registerServices(mux *http.ServeMux, opts []connect.HandlerOpti
 	mux.Handle(minecraftPath, minecraftHandler)
 
 	modPath, modHandler := discopanelv1connect.NewModServiceHandler(modService, opts...)
-	mux.Handle(modPath, modHandler)
+	mux.Handle(modPath, s.withLongWriteDeadline(modHandler))
 
 	modpackPath, modpackHandler := discopanelv1connect.NewModpackServiceHandler(modpackService, opts...)
-	mux.Handle(modpackPath, modpackHandler)
+	mux.Handle(modpackPath, s.withLongWriteDeadline(modpackHandler))
 
 	proxyPath, proxyHandler := discopanelv1connect.NewProxyServiceHandler(proxyService, opts...)
-	mux.Handle(proxyPath, proxyHandler)
+	mux.Handle(proxyPath, s.withLongWriteDeadline(proxyHandler))
 
 	serverPath, serverHandler := discopanelv1connect.NewServerServiceHandler(serverService, opts...)
-	mux.Handle(serverPath, serverHandler)
+	mux.Handle(serverPath, s.withLongWriteDeadline(serverHandler))
 
 	supportPath, supportHandler := discopanelv1connect.NewSupportServiceHandler(supportService, opts...)
-	mux.Handle(supportPath, supportHandler)
+	mux.Handle(supportPath, s.withLongWriteDeadline(supportHandler))
 
 	taskPath, taskHandler := discopanelv1connect.NewTaskServiceHandler(taskService, opts...)
-	mux.Handle(taskPath, taskHandler)
+	mux.Handle(taskPath, s.withLongWriteDeadline(taskHandler))
 
 	userPath, userHandler := discopanelv1connect.NewUserServiceHandler(userService, opts...)
 	mux.Handle(userPath, userHandler)
@@ -247,10 +265,25 @@ func (s *Server) registerServices(mux *http.ServeMux, opts []connect.HandlerOpti
 	mux.Handle(rolePath, roleHandler)
 
 	modulePath, moduleHandler := discopanelv1connect.NewModuleServiceHandler(moduleService, opts...)
-	mux.Handle(modulePath, moduleHandler)
+	mux.Handle(modulePath, s.withLongWriteDeadline(moduleHandler))
 
 	uploadPath, uploadHandler := discopanelv1connect.NewUploadServiceHandler(uploadService, opts...)
 	mux.Handle(uploadPath, uploadHandler)
+}
+
+// withLongWriteDeadline lifts the global server.write_timeout for services
+// whose calls legitimately take long: stopping a Minecraft server waits up to
+// docker.stop_timeout for it to save, and container creation may pull an
+// image. Without this the browser gets a timeout error while the operation
+// actually continues (and usually succeeds) in the background.
+func (s *Server) withLongWriteDeadline(h http.Handler) http.Handler {
+	d := time.Duration(s.config.Docker.StopTimeout)*time.Second*2 + 5*time.Minute
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(d)); err != nil {
+			s.log.Debug("Could not extend write deadline for %s: %v", r.URL.Path, err)
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 // The HTTP handler for the server
@@ -304,19 +337,21 @@ func (s *Server) authInterceptor() connect.UnaryInterceptorFunc {
 				s.log.Error("RBAC: no permission mapping for procedure %s, denying", procedure)
 				return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("no permission mapping for %s", procedure))
 			}
-			if s.enforcer != nil {
-				objectID := "*"
-				if perm.ObjectIDField != "" {
-					objectID = extractObjectID(req, perm.ObjectIDField)
-				}
-				allowed, err := s.enforcer.Enforce(user.Roles, perm.Resource, perm.Action, objectID)
-				if err != nil {
-					s.log.Error("RBAC enforcement error: %v", err)
-					return nil, connect.NewError(connect.CodeInternal, err)
-				}
-				if !allowed {
-					return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("insufficient permissions for %s/%s", perm.Resource, perm.Action))
-				}
+			if s.enforcer == nil {
+				return nil, connect.NewError(connect.CodeUnavailable, errors.New("authorization is not available"))
+			}
+			objectID := "*"
+			if perm.ObjectIDField != "" {
+				objectID = extractObjectID(req, perm.ObjectIDField)
+			}
+			allowed, err := s.enforcer.Enforce(user.Roles, perm.Resource, perm.Action, objectID)
+			if err != nil {
+				s.log.Error("RBAC enforcement error: %v", err)
+				return nil, connect.NewError(connect.CodeInternal, errors.New("authorization check failed"))
+			}
+			if !allowed {
+				s.log.Info("RBAC: denied %s for user %q (%s/%s on %s)", procedure, user.Username, perm.Resource, perm.Action, objectID)
+				return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("insufficient permissions for %s/%s", perm.Resource, perm.Action))
 			}
 
 			return next(ctx, req)

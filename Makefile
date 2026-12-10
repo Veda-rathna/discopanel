@@ -1,4 +1,4 @@
-.PHONY: dev prod clean build build-frontend run deps test fmt lint check help kill-dev image dev-docker dev-auth modules proto proto-clean proto-lint proto-format proto-breaking gen dev-docs
+.PHONY: ci-check dev prod clean build build-frontend run deps test fmt lint check help kill-dev image dev-docker dev-auth modules proto proto-clean proto-lint proto-format proto-breaking gen dev-docs
 
 DATA_DIR := ./data
 DOCKER_DATA_DIR := /tmp/discopanel
@@ -135,15 +135,20 @@ kill-dev:
 deps:
 	@echo "Installing Go dependencies..."
 	go mod download
-	@echo "Updating buf dependencies (using Docker)..."
-	$(BUF_RUN) dep update
 	@echo "Installing frontend dependencies..."
-	cd $(FRONTEND_DIR) && npm install
+	cd $(FRONTEND_DIR) && npm ci
 
 # Run tests
 test:
 	@echo "Running Go tests..."
 	go test ./...
+
+# Run the same checks as CI (needs generated protos: make proto)
+ci-check:
+	@test -z "$$(gofmt -l $$(git ls-files '*.go'))" || (echo "gofmt needed:"; gofmt -l $$(git ls-files '*.go'); exit 1)
+	go vet ./...
+	go test -race ./...
+	cd $(FRONTEND_DIR) && npm run check && npm run lint
 
 # Format code
 fmt:
@@ -162,10 +167,11 @@ check:
 	@echo "Type checking frontend..."
 	cd $(FRONTEND_DIR) && npm run check
 
+# Generates Go, TypeScript and OpenAPI code with pinned local plugins
+# (versions in scripts/proto-tools.conf). Needs Go and `npm ci` in web/discopanel.
 proto:
-	@echo "Generating protocol buffer code (using Docker)..."
-	$(BUF_RUN) generate
-	@echo "Proto generation complete!"
+	@echo "Generating protocol buffer code..."
+	sh scripts/gen-proto.sh
 
 proto-clean:
 	@echo "Cleaning generated proto files..."

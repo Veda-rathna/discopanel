@@ -76,8 +76,8 @@ func (s *FileService) ListFiles(ctx context.Context, req *connect.Request[v1.Lis
 	}
 
 	// Clean and validate path
-	fullPath := filepath.Join(server.DataPath, path)
-	if !files.IsWithinDir(server.DataPath, fullPath) {
+	fullPath, pathErr := files.ResolveWithin(server.DataPath, path)
+	if pathErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid path"))
 	}
 
@@ -100,6 +100,9 @@ func (s *FileService) ListFiles(ctx context.Context, req *connect.Request[v1.Lis
 }
 
 // GetFile gets a file's content
+// maxInlineFileSize is the largest file GetFile will return in one response.
+const maxInlineFileSize = 64 << 20
+
 func (s *FileService) GetFile(ctx context.Context, req *connect.Request[v1.GetFileRequest]) (*connect.Response[v1.GetFileResponse], error) {
 	msg := req.Msg
 
@@ -110,8 +113,8 @@ func (s *FileService) GetFile(ctx context.Context, req *connect.Request[v1.GetFi
 	}
 
 	// Clean and validate path
-	fullPath := filepath.Join(server.DataPath, msg.Path)
-	if !files.IsWithinDir(server.DataPath, fullPath) {
+	fullPath, pathErr := files.ResolveWithin(server.DataPath, msg.Path)
+	if pathErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid path"))
 	}
 
@@ -127,6 +130,14 @@ func (s *FileService) GetFile(ctx context.Context, req *connect.Request[v1.GetFi
 	// Don't serve directories
 	if info.IsDir() {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("path is a directory"))
+	}
+
+	// GetFile returns the whole file in one message, so refuse very large
+	// files instead of loading them into memory (a world region or a backup
+	// zip could be gigabytes). Large files are served by InitFileDownload,
+	// which streams them.
+	if info.Size() > maxInlineFileSize {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("file is too large to open here (%d MB, limit %d MB); use Download in the file manager instead", info.Size()>>20, maxInlineFileSize>>20))
 	}
 
 	// Read file content
@@ -185,8 +196,8 @@ func (s *FileService) SaveUploadedFile(ctx context.Context, req *connect.Request
 	}
 
 	// Clean and validate path
-	fullPath := filepath.Join(server.DataPath, targetPath)
-	if !files.IsWithinDir(server.DataPath, fullPath) {
+	fullPath, pathErr := files.ResolveWithin(server.DataPath, targetPath)
+	if pathErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid path"))
 	}
 
@@ -226,8 +237,8 @@ func (s *FileService) UpdateFile(ctx context.Context, req *connect.Request[v1.Up
 	}
 
 	// Clean and validate path
-	fullPath := filepath.Join(server.DataPath, msg.Path)
-	if !files.IsWithinDir(server.DataPath, fullPath) {
+	fullPath, pathErr := files.ResolveWithin(server.DataPath, msg.Path)
+	if pathErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid path"))
 	}
 
@@ -270,11 +281,11 @@ func (s *FileService) DeleteFile(ctx context.Context, req *connect.Request[v1.De
 	}
 
 	for _, p := range paths {
-		fullPath := filepath.Join(server.DataPath, p)
-		if !files.IsWithinDir(server.DataPath, fullPath) {
+		fullPath, pathErr := files.ResolveWithin(server.DataPath, p)
+		if pathErr != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid path: %s", p))
 		}
-		if fullPath == server.DataPath {
+		if fullPath == filepath.Clean(server.DataPath) {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("cannot delete server root directory"))
 		}
 
@@ -321,18 +332,18 @@ func (s *FileService) RenameFile(ctx context.Context, req *connect.Request[v1.Re
 	}
 
 	// Clean and validate old path
-	oldFullPath := filepath.Join(server.DataPath, msg.Path)
-	if !files.IsWithinDir(server.DataPath, oldFullPath) {
+	oldFullPath, pathErr := files.ResolveWithin(server.DataPath, msg.Path)
+	if pathErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid path"))
 	}
 
 	// Build new path
 	dir := filepath.Dir(msg.Path)
 	newPath := filepath.Join(dir, msg.NewName)
-	newFullPath := filepath.Join(server.DataPath, newPath)
+	newFullPath, newPathErr := files.ResolveWithin(server.DataPath, newPath)
 
 	// Validate new path
-	if !files.IsWithinDir(server.DataPath, newFullPath) {
+	if newPathErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid new path"))
 	}
 
@@ -372,8 +383,8 @@ func (s *FileService) ExtractArchive(ctx context.Context, req *connect.Request[v
 	}
 
 	// Clean and validate archive path
-	fullArchivePath := filepath.Join(server.DataPath, msg.Path)
-	if !files.IsWithinDir(server.DataPath, fullArchivePath) {
+	fullArchivePath, pathErr := files.ResolveWithin(server.DataPath, msg.Path)
+	if pathErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid archive path"))
 	}
 
@@ -475,8 +486,8 @@ func (s *FileService) CreateFolder(ctx context.Context, req *connect.Request[v1.
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("server not found"))
 	}
 
-	fullPath := filepath.Join(server.DataPath, msg.Path)
-	if !files.IsWithinDir(server.DataPath, fullPath) {
+	fullPath, pathErr := files.ResolveWithin(server.DataPath, msg.Path)
+	if pathErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid path"))
 	}
 
@@ -499,10 +510,10 @@ func (s *FileService) MoveFile(ctx context.Context, req *connect.Request[v1.Move
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("server not found"))
 	}
 
-	srcFull := filepath.Join(server.DataPath, msg.SourcePath)
-	dstFull := filepath.Join(server.DataPath, msg.DestinationPath)
+	srcFull, srcErr := files.ResolveWithin(server.DataPath, msg.SourcePath)
+	dstFull, dstErr := files.ResolveWithin(server.DataPath, msg.DestinationPath)
 
-	if !files.IsWithinDir(server.DataPath, srcFull) || !files.IsWithinDir(server.DataPath, dstFull) {
+	if srcErr != nil || dstErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid path"))
 	}
 
@@ -552,10 +563,10 @@ func (s *FileService) CopyFile(ctx context.Context, req *connect.Request[v1.Copy
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("server not found"))
 	}
 
-	srcFull := filepath.Join(server.DataPath, msg.SourcePath)
-	dstFull := filepath.Join(server.DataPath, msg.DestinationPath)
+	srcFull, srcErr := files.ResolveWithin(server.DataPath, msg.SourcePath)
+	dstFull, dstErr := files.ResolveWithin(server.DataPath, msg.DestinationPath)
 
-	if !files.IsWithinDir(server.DataPath, srcFull) || !files.IsWithinDir(server.DataPath, dstFull) {
+	if srcErr != nil || dstErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid path"))
 	}
 
@@ -608,8 +619,7 @@ func (s *FileService) CreateArchive(ctx context.Context, req *connect.Request[v1
 
 	// Validate all paths
 	for _, p := range msg.Paths {
-		fullPath := filepath.Join(server.DataPath, p)
-		if !files.IsWithinDir(server.DataPath, fullPath) {
+		if _, pathErr := files.ResolveWithin(server.DataPath, p); pathErr != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid path: %s", p))
 		}
 	}
@@ -627,8 +637,8 @@ func (s *FileService) CreateArchive(ctx context.Context, req *connect.Request[v1
 	if destDir == "" {
 		destDir = "."
 	}
-	destFull := filepath.Join(server.DataPath, destDir, archiveName)
-	if !files.IsWithinDir(server.DataPath, destFull) {
+	destFull, pathErr := files.ResolveWithin(server.DataPath, filepath.Join(destDir, archiveName))
+	if pathErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid destination path"))
 	}
 
@@ -661,8 +671,7 @@ func (s *FileService) DownloadArchive(ctx context.Context, req *connect.Request[
 	}
 
 	for _, p := range msg.Paths {
-		fullPath := filepath.Join(server.DataPath, p)
-		if !files.IsWithinDir(server.DataPath, fullPath) {
+		if _, pathErr := files.ResolveWithin(server.DataPath, p); pathErr != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid path: %s", p))
 		}
 	}
@@ -709,8 +718,8 @@ func (s *FileService) InitFileDownload(ctx context.Context, req *connect.Request
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("server not found"))
 	}
 
-	fullPath := filepath.Join(server.DataPath, msg.Path)
-	if !files.IsWithinDir(server.DataPath, fullPath) {
+	fullPath, pathErr := files.ResolveWithin(server.DataPath, msg.Path)
+	if pathErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid path"))
 	}
 

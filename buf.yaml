@@ -2,6 +2,15 @@ version: v2
 modules:
   - path: proto
     name: github.com/nickheyer/discopanel
+  # Vendored third-party protos (gnostic OpenAPI v3 annotations). Kept in-repo
+  # so code generation never depends on the Buf Schema Registry being reachable.
+  - path: third_party/proto
+    lint:
+      ignore:
+        - third_party/proto
+    breaking:
+      ignore:
+        - third_party/proto
 lint:
   use:
     - STANDARD
@@ -19,6 +28,3 @@ breaking:
   except:
     - EXTENSION_NO_DELETE
     - FIELD_SAME_DEFAULT
-deps:
-  - buf.build/googleapis/googleapis
-  - buf.build/gnostic/gnostic

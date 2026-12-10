@@ -16,7 +16,6 @@
 		Terminal,
 		Cpu,
 		Server,
-		ExternalLink,
 		Package,
 		RefreshCw
 	} from '@lucide/svelte';

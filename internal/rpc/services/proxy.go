@@ -431,6 +431,12 @@ func (s *ProxyService) GetServerRouting(ctx context.Context, req *connect.Reques
 func (s *ProxyService) UpdateServerRouting(ctx context.Context, req *connect.Request[v1.UpdateServerRoutingRequest]) (*connect.Response[v1.UpdateServerRoutingResponse], error) {
 	msg := req.Msg
 
+	unlock, err := lockServer(ctx, msg.ServerId)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	server, err := s.store.GetServer(ctx, msg.ServerId)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("server not found"))
@@ -530,8 +536,9 @@ func (s *ProxyService) UpdateServerRouting(ctx context.Context, req *connect.Req
 				server.ContainerID = result.NewContainerID
 				server.Status = storage.StatusError
 			} else {
+				// Keep the previous container ID (it may still exist); the next
+				// start self-heals a stale ID.
 				server.Status = storage.StatusError
-				server.ContainerID = ""
 				// Remove route since there's no valid container
 				if s.proxyManager != nil && hostname != "" {
 					s.proxyManager.RemoveRouteByHostname(hostname, listenerID)
@@ -540,7 +547,7 @@ func (s *ProxyService) UpdateServerRouting(ctx context.Context, req *connect.Req
 		} else {
 			server.ContainerID = result.NewContainerID
 			if result.WasRunning {
-				server.Status = storage.StatusRunning
+				server.Status = storage.StatusStarting
 			} else {
 				server.Status = storage.StatusStopped
 			}

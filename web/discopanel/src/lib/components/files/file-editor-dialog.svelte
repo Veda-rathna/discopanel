@@ -13,33 +13,8 @@
 	import { toast } from 'svelte-sonner';
 	import { Loader2, Save, X, Maximize2, Minimize2 } from '@lucide/svelte';
 	import type { FileInfo } from '$lib/proto/discopanel/v1/file_pb';
-	import * as monaco from 'monaco-editor';
-	import editorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker';
-	import jsonWorker from 'monaco-editor/esm/vs/language/json/json.worker?worker';
-	import cssWorker from 'monaco-editor/esm/vs/language/css/css.worker?worker';
-	import htmlWorker from 'monaco-editor/esm/vs/language/html/html.worker?worker';
-	import tsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker';
-
-	// Configure Monaco Environment only once globally
-	if (!self.MonacoEnvironment) {
-		self.MonacoEnvironment = {
-			getWorker(_, label: string) {
-				if (label === 'json') {
-					return new jsonWorker();
-				}
-				if (label === 'css' || label === 'scss' || label === 'less') {
-					return new cssWorker();
-				}
-				if (label === 'html' || label === 'handlebars' || label === 'razor') {
-					return new htmlWorker();
-				}
-				if (label === 'typescript' || label === 'javascript') {
-					return new tsWorker();
-				}
-				return new editorWorker();
-			}
-		};
-	}
+	import type * as Monaco from 'monaco-editor';
+	import { loadMonaco } from '$lib/monaco/loader';
 
 	interface Props {
 		serverId: string;
@@ -58,7 +33,10 @@
 	let isDirty = $derived(content !== originalContent);
 	let isFullscreen = $state(false);
 	let editorContainer = $state<HTMLDivElement>();
-	let editor = $state<monaco.editor.IStandaloneCodeEditor | null>(null);
+	let editor = $state.raw<Monaco.editor.IStandaloneCodeEditor | null>(null);
+	// True while the Monaco chunk is being fetched for this dialog session
+	let editorLoading = $state(false);
+	let editorFailed = $state(false);
 	let loadedFilePath = $state<string | null>(null);
 	let resizeObserver = $state<ResizeObserver | null>(null);
 	let contentLoaded = $state(false);
@@ -79,6 +57,7 @@
 			isFullscreen = false;
 			loadedFilePath = null;
 			contentLoaded = false;
+			editorFailed = false;
 			if (editor) {
 				editor.dispose();
 				editor = null;
@@ -92,7 +71,15 @@
 
 	// Create editor when content is loaded
 	$effect(() => {
-		if (open && editorContainer && contentLoaded && !editor && !loading) {
+		if (
+			open &&
+			editorContainer &&
+			contentLoaded &&
+			!editor &&
+			!loading &&
+			!editorLoading &&
+			!editorFailed
+		) {
 			createEditor();
 		}
 	});
@@ -155,13 +142,29 @@
 		onClose();
 	}
 
-	function createEditor() {
+	async function createEditor() {
 		if (!editorContainer) return;
+		const container = editorContainer;
+		const path = loadedFilePath;
+
+		editorLoading = true;
+		let monaco: Awaited<ReturnType<typeof loadMonaco>>;
+		try {
+			monaco = await loadMonaco();
+		} catch {
+			editorFailed = true; // don't retry in a loop; reopening the dialog retries
+			toast.error('Failed to load the code editor');
+			return;
+		} finally {
+			editorLoading = false;
+		}
+		// The dialog may have closed or switched files while Monaco was loading
+		if (!open || editor || path !== loadedFilePath || container !== editorContainer) return;
 
 		// Determine if file is large (over 100KB)
 		const isLargeFile = content.length > 100000;
 
-		editor = monaco.editor.create(editorContainer, {
+		const instance = monaco.editor.create(container, {
 			value: content,
 			language: file ? getFileLanguage(file.name) : 'plaintext',
 			theme: 'vs-dark',
@@ -192,25 +195,24 @@
 		});
 
 		// Manual resize handling for better performance
+		editor = instance;
 		resizeObserver = new ResizeObserver(() => {
-			editor?.layout();
+			instance.layout();
 		});
-		resizeObserver.observe(editorContainer);
+		resizeObserver.observe(container);
 
 		// Add save shortcut
-		editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+		instance.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
 			handleSave();
 		});
 
 		// Track content changes
-		editor.onDidChangeModelContent(() => {
-			if (editor) {
-				content = editor.getValue();
-			}
+		instance.onDidChangeModelContent(() => {
+			content = instance.getValue();
 		});
 
 		// Focus editor
-		editor.focus();
+		instance.focus();
 	}
 
 	function getFileLanguage(fileName: string): string {
@@ -323,7 +325,7 @@
 		</DialogHeader>
 
 		<div class="relative min-h-0 flex-1 overflow-hidden rounded-md border bg-background">
-			{#if loading}
+			{#if loading || editorLoading}
 				<div class="absolute inset-0 z-10 flex items-center justify-center bg-background/80">
 					<Loader2 class="h-8 w-8 animate-spin" />
 				</div>

@@ -19,6 +19,7 @@ require (
 	github.com/mholt/archives v0.1.5
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/spf13/viper v1.20.1
+	github.com/tidwall/gjson v1.18.0
 	golang.org/x/crypto v0.46.0
 	golang.org/x/oauth2 v0.35.0
 	google.golang.org/protobuf v1.36.10
@@ -26,7 +27,6 @@ require (
 	gopkg.in/yaml.v3 v3.0.1
 	gorm.io/driver/sqlite v1.6.0
 	gorm.io/gorm v1.31.1
-	github.com/tidwall/gjson v1.18.0
 )
 
 require (

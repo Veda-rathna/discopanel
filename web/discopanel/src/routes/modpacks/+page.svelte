@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import { safeExternalUrl } from '$lib/utils/safe-url';
 	import { Button } from '$lib/components/ui/button';
 	import { Input } from '$lib/components/ui/input';
 	import {
@@ -630,8 +631,13 @@
 
 					<div class="mt-4 flex items-center justify-between gap-2">
 						<div class="flex items-center gap-2">
-							{#if modpack.websiteUrl}
-								<a href={modpack.websiteUrl} target="_blank" rel="noopener noreferrer">
+							{#if safeExternalUrl(modpack.websiteUrl)}
+								<!-- eslint-disable svelte/no-navigation-without-resolve -- external URL -->
+								<a
+									href={safeExternalUrl(modpack.websiteUrl)}
+									target="_blank"
+									rel="noopener noreferrer"
+								>
 									<Button variant="outline" size="sm">
 										<ExternalLink class="mr-1 h-3 w-3" />
 										View
