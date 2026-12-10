@@ -11,11 +11,11 @@
 # months from now does not silently switch toolchains.
 
 ARG APP_VERSION=dev
-ARG GO_IMAGE=golang:1.25-alpine3.22
+ARG GO_IMAGE=golang:1.26-alpine3.22
 ARG NODE_IMAGE=node:22-alpine3.22
 ARG RUNTIME_IMAGE=alpine:3.22
 # glibc-based toolchain for the native Linux binary (runs on Debian 12+ hosts).
-ARG NATIVE_GO_IMAGE=golang:1.25-bookworm
+ARG NATIVE_GO_IMAGE=golang:1.26-bookworm
 
 # ---------------------------------------------------------------------------
 # Code generation tools (Go-based protoc plugins + buf), pinned in
