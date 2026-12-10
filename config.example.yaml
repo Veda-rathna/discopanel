@@ -39,6 +39,14 @@ docker:
   #   your.label.key: "your_label_value"
   #   other.label.key: "other_label_value"
   labels: '{ }'
+  # Seconds a Minecraft server gets to save the world and shut down before
+  # Docker kills it. Keep the systemd TimeoutStopSec / compose
+  # stop_grace_period above this value + 45 seconds.
+  stop_timeout: 120
+  # "safe" (default): on startup, remove only STOPPED containers that carry
+  # DiscoPanel labels but belong to no known server or module.
+  # "off": never remove anything automatically.
+  cleanup_orphans: "safe"
 
 # Storage configuration
 storage:
@@ -46,6 +54,12 @@ storage:
   backup_dir: "./backups"
   temp_dir: "./tmp"
   max_upload_size: 524288000  # 500MB in bytes
+  # Only needed when DiscoPanel itself runs in a container AND data_dir is
+  # mounted at a different path on the host. Absolute host path of data_dir.
+  # Leave empty when the panel runs natively, or when the host directory is
+  # mounted at the same path inside the container (recommended).
+  # Env: DISCOPANEL_HOST_DATA_PATH
+  host_data_path: ""
 
 # Authentication configuration
 auth:

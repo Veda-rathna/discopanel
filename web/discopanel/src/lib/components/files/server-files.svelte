@@ -792,28 +792,6 @@
 	}
 
 	let containerEl = $state<HTMLDivElement>();
-	let heightStyle = $state('max-height: 600px');
-
-	function measure() {
-		if (!containerEl) return;
-		const rect = containerEl.getBoundingClientRect();
-		const available = window.innerHeight - rect.top - 24;
-		heightStyle = `height: ${Math.max(200, available)}px`;
-	}
-
-	$effect(() => {
-		if (containerEl && active) {
-			// Measure after layout settles
-			const frame = requestAnimationFrame(() => {
-				requestAnimationFrame(measure);
-			});
-			window.addEventListener('resize', measure);
-			return () => {
-				cancelAnimationFrame(frame);
-				window.removeEventListener('resize', measure);
-			};
-		}
-	});
 </script>
 
 <div bind:this={containerEl} class="flex flex-col overflow-hidden rounded-lg border bg-background">

@@ -1,29 +1,42 @@
+# Code generation for DiscoPanel.
+#
+# All plugins are LOCAL binaries with pinned versions (see scripts/gen-proto.sh).
+# Never use unpinned remote plugins here: `buf.build/connectrpc/go` without a
+# version resolves to the newest release, and connect-go v2 generates imports of
+# `connectrpc.com/connect/v2`, which does not match the v1 runtime in go.mod.
+#
+# The Go plugin versions MUST match go.mod:
+#   protoc-gen-go         <-> google.golang.org/protobuf
+#   protoc-gen-connect-go <-> connectrpc.com/connect
+# The TypeScript plugin version comes from web/discopanel/package-lock.json.
 version: v2
+clean: false
+inputs:
+  - directory: .
+    paths:
+      - proto/discopanel
 plugins:
-  - remote: buf.build/community/sudorandom-connect-openapi:v0.21.3
+  - local: protoc-gen-connect-openapi
     out: web/discopanel/static
     opt:
       - path=schemav1.yaml
 
-  - remote: buf.build/community/sudorandom-connect-openapi:v0.21.3
+  - local: protoc-gen-connect-openapi
     out: docs/discopanel/public
     opt:
       - path=schemav1.yaml
 
-  # Generate Go code with protoc-gen-go
-  - remote: buf.build/protocolbuffers/go
+  - local: protoc-gen-go
     out: pkg/proto
     opt:
       - paths=source_relative
 
-  # Generate Connect-Go
-  - remote: buf.build/connectrpc/go
+  - local: protoc-gen-connect-go
     out: pkg/proto
     opt:
       - paths=source_relative
 
-  # Generate TypeScript
-  - remote: buf.build/bufbuild/es
+  - local: protoc-gen-es
     out: web/discopanel/src/lib/proto
     opt:
       - target=ts

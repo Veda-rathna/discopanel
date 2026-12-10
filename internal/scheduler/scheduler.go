@@ -16,6 +16,7 @@ import (
 	"github.com/nickheyer/discopanel/internal/docker"
 	"github.com/nickheyer/discopanel/internal/events"
 	"github.com/nickheyer/discopanel/internal/metrics"
+	"github.com/nickheyer/discopanel/internal/serverlock"
 	"github.com/nickheyer/discopanel/internal/webhook"
 	"github.com/nickheyer/discopanel/pkg/logger"
 	v1 "github.com/nickheyer/discopanel/pkg/proto/discopanel/v1"
@@ -501,45 +502,83 @@ func (s *Scheduler) executeCommandTask(ctx context.Context, server *storage.Serv
 	return output, err
 }
 
+// lockServerForTask takes the per-server lifecycle lock so a scheduled
+// start/stop/restart can't interleave with an administrator's action.
+func lockServerForTask(ctx context.Context, server *storage.Server) (func(), error) {
+	unlock, err := serverlock.Lock(ctx, server.ID)
+	if err != nil {
+		return nil, fmt.Errorf("server is busy with another operation: %w", err)
+	}
+	return unlock, nil
+}
+
+// markStarted records a successful (re)start without touching other fields.
+func (s *Scheduler) markStarted(ctx context.Context, server *storage.Server) {
+	now := time.Now()
+	if err := s.store.UpdateServerFields(ctx, server.ID, map[string]any{
+		"status":       storage.StatusStarting,
+		"last_started": &now,
+	}); err != nil {
+		s.log.Error("Failed to record start of server %s: %v", server.Name, err)
+	}
+}
+
+// markMissingContainer records that the server's container no longer exists.
+func (s *Scheduler) markMissingContainer(ctx context.Context, server *storage.Server) {
+	if err := s.store.UpdateServerFields(ctx, server.ID, map[string]any{
+		"container_id": "",
+		"status":       storage.StatusStopped,
+	}); err != nil {
+		s.log.Error("Failed to update server %s: %v", server.Name, err)
+	}
+}
+
 func (s *Scheduler) executeRestartTask(ctx context.Context, server *storage.Server, _ *storage.ScheduledTask) (string, error) {
+	unlock, err := lockServerForTask(ctx, server)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
 	if server.ContainerID == "" {
 		return "", fmt.Errorf("server has no container")
 	}
 
-	// Stop container
+	// Stop container (waits up to docker.stop_timeout for a clean save)
 	found, err := s.docker.StopContainer(ctx, server.ContainerID)
 	if err != nil {
 		return "", fmt.Errorf("failed to stop: %w", err)
 	}
 	if !found {
-		server.ContainerID = ""
-		server.Status = storage.StatusStopped
-		s.store.UpdateServer(ctx, server)
+		s.markMissingContainer(ctx, server)
 		return "container not found, marked as stopped", nil
 	}
 
-	// Wait a moment
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case <-time.After(2 * time.Second):
-	}
+	// Give Docker a moment before starting again
+	time.Sleep(2 * time.Second)
 
-	// Start container
-	if err := s.docker.StartContainer(ctx, server.ContainerID); err != nil {
+	// Start container. Use a detached context: having stopped the server, we
+	// must not leave it down just because the task's own timeout expired.
+	startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+	if err := s.docker.StartContainer(startCtx, server.ContainerID); err != nil {
+		if uerr := s.store.UpdateServerStatus(startCtx, server.ID, storage.StatusError); uerr != nil {
+			s.log.Error("Failed to record error status for %s: %v", server.Name, uerr)
+		}
 		return "", fmt.Errorf("failed to start: %w", err)
 	}
 
-	// Update server status
-	server.Status = storage.StatusStarting
-	now := time.Now()
-	server.LastStarted = &now
-	s.store.UpdateServer(ctx, server)
-
+	s.markStarted(startCtx, server)
 	return "server restarted successfully", nil
 }
 
 func (s *Scheduler) executeStartTask(ctx context.Context, server *storage.Server, _ *storage.ScheduledTask) (string, error) {
+	unlock, err := lockServerForTask(ctx, server)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
 	if server.ContainerID == "" {
 		return "", fmt.Errorf("server has no container")
 	}
@@ -548,15 +587,17 @@ func (s *Scheduler) executeStartTask(ctx context.Context, server *storage.Server
 		return "", fmt.Errorf("failed to start: %w", err)
 	}
 
-	server.Status = storage.StatusStarting
-	now := time.Now()
-	server.LastStarted = &now
-	s.store.UpdateServer(ctx, server)
-
+	s.markStarted(ctx, server)
 	return "server started successfully", nil
 }
 
 func (s *Scheduler) executeStopTask(ctx context.Context, server *storage.Server, _ *storage.ScheduledTask) (string, error) {
+	unlock, err := lockServerForTask(ctx, server)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
 	if server.ContainerID == "" {
 		return "", fmt.Errorf("server has no container")
 	}
@@ -566,15 +607,13 @@ func (s *Scheduler) executeStopTask(ctx context.Context, server *storage.Server,
 		return "", fmt.Errorf("failed to stop: %w", err)
 	}
 	if !found {
-		server.ContainerID = ""
-		server.Status = storage.StatusStopped
-		s.store.UpdateServer(ctx, server)
+		s.markMissingContainer(ctx, server)
 		return "container not found, marked as stopped", nil
 	}
 
-	server.Status = storage.StatusStopping
-	s.store.UpdateServer(ctx, server)
-
+	if err := s.store.UpdateServerStatus(ctx, server.ID, storage.StatusStopped); err != nil {
+		s.log.Error("Failed to record stop of server %s: %v", server.Name, err)
+	}
 	return "server stopped successfully", nil
 }
 

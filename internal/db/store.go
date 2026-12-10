@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/go-viper/mapstructure/v2"
@@ -24,7 +26,7 @@ type Store struct {
 }
 
 func NewSQLiteStore(cfg *config.Config) (*Store, error) {
-	db, err := gorm.Open(sqlite.Open(cfg.Database.Path), &gorm.Config{
+	db, err := gorm.Open(sqlite.Open(sqliteDSN(cfg.Database.Path)), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 		NowFunc: func() time.Time {
 			return time.Now().UTC()
@@ -51,6 +53,12 @@ func NewSQLiteStore(cfg *config.Config) (*Store, error) {
 
 	store := &Store{db: db, cfg: cfg}
 
+	// Fail fast with a clear message if the database is unreadable or corrupt,
+	// before anything (migrations, backups) touches it.
+	if err := sqlDB.Ping(); err != nil {
+		return nil, fmt.Errorf("failed to open database %s: %w", cfg.Database.Path, err)
+	}
+
 	if cfg.Database.AutoMigrate {
 		if err := store.Migrate(); err != nil {
 			return nil, fmt.Errorf("failed to migrate database: %w", err)
@@ -58,6 +66,31 @@ func NewSQLiteStore(cfg *config.Config) (*Store, error) {
 	}
 
 	return store, nil
+}
+
+// sqliteDSN builds the connection string for the mattn/go-sqlite3 driver.
+//
+//   - _busy_timeout: wait (instead of failing with "database is locked") when
+//     another connection holds the write lock. Without it, concurrent API
+//     requests and background workers randomly fail under load.
+//   - _journal_mode=WAL: readers no longer block the writer and vice versa.
+//     WAL is persistent in the database file and is fully supported by older
+//     DiscoPanel binaries (same SQLite driver), so rollback stays possible.
+//     Note: with WAL, back up the database with the panel stopped (or copy the
+//     -wal file too); the pre-migration backup uses VACUUM INTO which is safe.
+//   - _synchronous=NORMAL: the recommended durability level for WAL mode.
+//
+// _txlock is deliberately left at SQLite's default (deferred). "immediate"
+// deadlocks the casbin gorm adapter, which begins a transaction and then
+// writes through a different pooled connection (see rbac_store_test.go).
+//
+// Special paths (":memory:", "file:" URIs) are passed through unchanged.
+func sqliteDSN(path string) string {
+	if path == ":memory:" || strings.HasPrefix(path, "file:") {
+		return path
+	}
+	escaped := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(filepath.ToSlash(path))
+	return "file:" + escaped + "?_busy_timeout=10000&_journal_mode=WAL&_synchronous=NORMAL"
 }
 
 func (s *Store) DB() *gorm.DB {
@@ -88,7 +121,7 @@ func (s *Store) GetServer(ctx context.Context, id string) (*Server, error) {
 	err := s.db.WithContext(ctx).First(&server, "id = ?", id).Error
 	if err != nil {
 		if err == gorm.ErrRecordNotFound {
-			return nil, fmt.Errorf("server not found")
+			return nil, ErrServerNotFound
 		}
 		return nil, err
 	}
@@ -101,12 +134,47 @@ func (s *Store) ListServers(ctx context.Context) ([]*Server, error) {
 	return servers, err
 }
 
+// ErrServerNotFound is returned when an update targets a server that no
+// longer exists (for example it was deleted concurrently).
+var ErrServerNotFound = errors.New("server not found")
+
+// UpdateServer writes every persisted field of server. Unlike gorm's Save it
+// never INSERTs: updating a server that was deleted in the meantime returns
+// ErrServerNotFound instead of silently resurrecting the row.
+//
+// Prefer UpdateServerStatus / UpdateServerFields for partial updates so that
+// concurrent writers (status monitor, API requests, scheduler) don't overwrite
+// each other's changes with stale copies.
 func (s *Store) UpdateServer(ctx context.Context, server *Server) error {
-	if err := s.db.WithContext(ctx).Save(server).Error; err != nil {
-		return err
+	res := s.db.WithContext(ctx).Model(server).Select("*").Omit("CreatedAt").Updates(server)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return ErrServerNotFound
 	}
 	// Sync config with updated server settings
 	return s.SyncServerConfigWithServer(ctx, server)
+}
+
+// UpdateServerStatus changes only the status column of a server.
+func (s *Store) UpdateServerStatus(ctx context.Context, id string, status ServerStatus) error {
+	return s.UpdateServerFields(ctx, id, map[string]any{"status": status})
+}
+
+// UpdateServerFields updates only the given columns (keys are column names).
+func (s *Store) UpdateServerFields(ctx context.Context, id string, fields map[string]any) error {
+	if len(fields) == 0 {
+		return nil
+	}
+	res := s.db.WithContext(ctx).Model(&Server{}).Where("id = ?", id).Updates(fields)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return ErrServerNotFound
+	}
+	return nil
 }
 
 func (s *Store) DeleteServer(ctx context.Context, id string) error {
@@ -187,32 +255,44 @@ func (s *Store) ClearEphemeralConfigFields(ctx context.Context, serverID string)
 		return err
 	}
 
-	// Clear ephemeral fields
-	config.CFForceReinstallModloader = nil
+	if config.CFForceReinstallModloader == nil {
+		return nil
+	}
 
-	return s.SaveServerConfig(ctx, config)
+	// Clear ephemeral fields (targeted update so concurrent edits survive)
+	return s.db.WithContext(ctx).Model(config).Select("CFForceReinstallModloader").
+		Updates(&ServerConfig{CFForceReinstallModloader: nil}).Error
 }
 
 // SyncServerConfigWithServer updates system fields in ServerConfig based on Server settings
 func (s *Store) SyncServerConfigWithServer(ctx context.Context, server *Server) error {
+	stringPtr := func(s string) *string { return &s }
+	intPtr := func(i int) *int { return &i }
+
 	// Get or create config
 	config, err := s.GetServerConfig(ctx, server.ID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			config = s.CreateDefaultServerConfig(server.ID)
-		} else {
-			return err
+			config.Type = stringPtr(string(server.ModLoader))
+			config.Version = stringPtr(server.MCVersion)
+			config.ServerPort = intPtr(server.Port)
+			config.MaxPlayers = intPtr(server.MaxPlayers)
+			return s.SaveServerConfig(ctx, config)
 		}
+		return err
 	}
 
-	stringPtr := func(s string) *string { return &s }
-	intPtr := func(i int) *int { return &i }
-	config.Type = stringPtr(string(server.ModLoader))
-	config.Version = stringPtr(server.MCVersion)
-	config.ServerPort = intPtr(server.Port)
-	config.MaxPlayers = intPtr(server.MaxPlayers)
-
-	return s.SaveServerConfig(ctx, config)
+	// Only touch the system-managed columns so a concurrent config edit made
+	// by a user is never overwritten by this sync.
+	return s.db.WithContext(ctx).Model(config).
+		Select("Type", "Version", "ServerPort", "MaxPlayers").
+		Updates(&ServerConfig{
+			Type:       stringPtr(string(server.ModLoader)),
+			Version:    stringPtr(server.MCVersion),
+			ServerPort: intPtr(server.Port),
+			MaxPlayers: intPtr(server.MaxPlayers),
+		}).Error
 }
 
 func (s *Store) CreateDefaultServerConfig(serverID string) *ServerConfig {

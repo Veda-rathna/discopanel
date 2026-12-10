@@ -120,7 +120,7 @@ func (s *SupportService) GenerateSupportBundle(ctx context.Context, req *connect
 
 	// 2. Add database/configs to bundle if requested
 	if includeConfigs {
-		if err := s.addDatabaseToBundle(tarWriter); err != nil {
+		if err := s.addDatabaseToBundle(tarWriter, tempDir); err != nil {
 			s.log.Error("Failed to add database to bundle: %v", err)
 			// Continue without failing
 			s.log.Warn("Continuing without database")
@@ -253,7 +253,7 @@ func (s *SupportService) UploadSupportBundle(ctx context.Context, req *connect.R
 
 	// 2. Add database/configs to bundle if requested
 	if includeConfigs {
-		if err := s.addDatabaseToBundle(tarWriter); err != nil {
+		if err := s.addDatabaseToBundle(tarWriter, tempDir); err != nil {
 			s.log.Error("Failed to add database to bundle: %v", err)
 			// Continue without failing
 			s.log.Warn("Continuing without database")
@@ -502,15 +502,17 @@ func (s *SupportService) addLogsToBundle(ctx context.Context, tarWriter *tar.Wri
 }
 
 // addDatabaseToBundle adds the database to the tar archive
-func (s *SupportService) addDatabaseToBundle(tarWriter *tar.Writer) error {
-	dbPath := s.config.Database.Path
-
-	if !fileExists(dbPath) {
-		return fmt.Errorf("database file not found at %s", dbPath)
+// addDatabaseToBundle adds a SANITIZED snapshot of the database: sessions,
+// API tokens, password hashes, the JWT signing secret and server secrets are
+// removed (see storage.ExportSanitizedCopy). The raw database must never leave
+// the machine: with the JWT secret anyone could forge an admin session.
+func (s *SupportService) addDatabaseToBundle(tarWriter *tar.Writer, tempDir string) error {
+	snapshot := filepath.Join(tempDir, "discopanel-sanitized.db")
+	if err := s.store.ExportSanitizedCopy(snapshot); err != nil {
+		return fmt.Errorf("failed to create sanitized database snapshot: %w", err)
 	}
-
-	// Copy database file to tar
-	return addFileToTar(tarWriter, dbPath, "database/discopanel.db")
+	defer os.Remove(snapshot)
+	return addFileToTar(tarWriter, snapshot, "database/discopanel.db")
 }
 
 // addServerConfigsToBundle adds server configuration files to the bundle
@@ -544,7 +546,7 @@ func (s *SupportService) addServerConfigsToBundle(ctx context.Context, tarWriter
 		}
 
 		// Marshal server config to JSON
-		configData, err := json.MarshalIndent(serverConfig, "", "  ")
+		configData, err := json.MarshalIndent(storage.RedactServerConfig(serverConfig), "", "  ")
 		if err != nil {
 			s.log.Warn("Failed to marshal config for server %s: %v", server.Name, err)
 			continue
@@ -570,7 +572,7 @@ func (s *SupportService) addServerConfigsToBundle(ctx context.Context, tarWriter
 		serverPropsPath := filepath.Join(server.DataPath, "server.properties")
 		if fileExists(serverPropsPath) {
 			targetPath := fmt.Sprintf("configs/servers/%s_server.properties", server.Name)
-			if err := addFileToTar(tarWriter, serverPropsPath, targetPath); err != nil {
+			if err := addRedactedPropertiesToTar(tarWriter, serverPropsPath, targetPath); err != nil {
 				s.log.Warn("Failed to add server.properties for %s: %v", server.Name, err)
 			}
 		}
@@ -716,6 +718,29 @@ func addFileToTar(tw *tar.Writer, sourcePath, destPath string) error {
 	}
 
 	_, err = io.Copy(tw, file)
+	return err
+}
+
+// addRedactedPropertiesToTar adds a server.properties file with secret values
+// (rcon.password, management server secrets) replaced.
+func addRedactedPropertiesToTar(tw *tar.Writer, sourcePath, destPath string) error {
+	data, err := os.ReadFile(sourcePath)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(string(data), "\n")
+	for i, line := range lines {
+		key, _, found := strings.Cut(line, "=")
+		k := strings.ToLower(strings.TrimSpace(key))
+		if found && (strings.Contains(k, "password") || strings.Contains(k, "secret") || strings.Contains(k, "token")) {
+			lines[i] = key + "=[redacted]"
+		}
+	}
+	out := []byte(strings.Join(lines, "\n"))
+	if err := tw.WriteHeader(&tar.Header{Name: destPath, Size: int64(len(out)), Mode: 0644, ModTime: time.Now()}); err != nil {
+		return err
+	}
+	_, err = tw.Write(out)
 	return err
 }
 

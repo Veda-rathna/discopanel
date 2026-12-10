@@ -76,6 +76,12 @@ func (s *ConfigService) GetServerConfig(ctx context.Context, req *connect.Reques
 func (s *ConfigService) UpdateServerConfig(ctx context.Context, req *connect.Request[v1.UpdateServerConfigRequest]) (*connect.Response[v1.UpdateServerConfigResponse], error) {
 	msg := req.Msg
 
+	unlock, err := lockServer(ctx, msg.ServerId)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	// Get server info
 	server, err := s.store.GetServer(ctx, msg.ServerId)
 	if err != nil {
@@ -173,41 +179,35 @@ func (s *ConfigService) UpdateGlobalSettings(ctx context.Context, req *connect.R
 	}), nil
 }
 
+// recreateContainer replaces the server's container so new environment
+// settings take effect. The world data lives in the bind-mounted data
+// directory and is untouched. Only container_id/status/last_started are
+// written back, so other server settings can't be overwritten with stale data.
 func (s *ConfigService) recreateContainer(ctx context.Context, server *storage.Server, config *storage.ServerConfig) error {
-	oldContainerID := server.ContainerID
-	wasRunning := false
-	if server.Status == storage.StatusRunning {
-		wasRunning = true
-		if _, err := s.docker.StopContainer(ctx, oldContainerID); err != nil {
-			return err
-		}
-		time.Sleep(2 * time.Second)
+	result, err := s.docker.RecreateContainer(ctx, server.ContainerID, server, config)
+	fields := map[string]any{}
+	if result != nil && result.NewContainerID != "" {
+		fields["container_id"] = result.NewContainerID
 	}
-
-	if err := s.docker.RemoveContainer(ctx, oldContainerID); err != nil {
-		return err
+	if err != nil {
+		// Keep the previous container_id when no new container exists: the
+		// old container may still be there, and a stale ID is self-healing
+		// (the next start recreates the container).
+		fields["status"] = storage.StatusError
+	} else if result.WasRunning {
+		now := time.Now()
+		fields["status"] = storage.StatusStarting
+		fields["last_started"] = &now
+	} else {
+		fields["status"] = storage.StatusStopped
 	}
-
-	newContainerID, err := s.docker.CreateContainer(ctx, server, config)
+	if uerr := s.store.UpdateServerFields(ctx, server.ID, fields); uerr != nil {
+		s.log.Error("Failed to record recreated container for server %s: %v", server.ID, uerr)
+	}
 	if err != nil {
 		return err
 	}
-
-	server.ContainerID = newContainerID
-	if err := s.store.UpdateServer(ctx, server); err != nil {
-		return err
-	}
-
-	if wasRunning {
-		if err := s.docker.StartContainer(ctx, newContainerID); err != nil {
-			return err
-		}
-		server.Status = storage.StatusStarting
-		now := time.Now()
-		server.LastStarted = &now
-		s.store.UpdateServer(ctx, server)
-	}
-	s.log.Info("Container recreated with updated configuration")
+	s.log.Info("Container for server %s recreated with updated configuration", server.Name)
 	return nil
 }
 

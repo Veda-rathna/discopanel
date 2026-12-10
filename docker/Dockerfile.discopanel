@@ -1,34 +1,78 @@
+# DiscoPanel image.
+#
+# Build (from the repository root):
+#   docker build --platform linux/amd64 -f docker/Dockerfile.discopanel -t discopanel-veda:upgrade .
+#
+# The build is self-contained: protobuf code, the frontend and the Go binary are
+# all generated inside the build from files tracked in git. Generated files and
+# build output on the developer's machine are excluded by .dockerignore.
+#
+# Base images are pinned to a major/minor line (not `latest`) so a rebuild
+# months from now does not silently switch toolchains.
+
 ARG APP_VERSION=dev
+ARG GO_IMAGE=golang:1.26-alpine3.22
+ARG NODE_IMAGE=node:22-alpine3.22
+ARG RUNTIME_IMAGE=alpine:3.22
+# glibc-based toolchain for the native Linux binary (runs on Debian 12+ hosts).
+ARG NATIVE_GO_IMAGE=golang:1.26-bookworm
 
-# Generate protobuf code using buf
-FROM bufbuild/buf:latest AS proto-builder
+# ---------------------------------------------------------------------------
+# Code generation tools (Go-based protoc plugins + buf), pinned in
+# scripts/proto-tools.conf. Installed from the Go module proxy; the Buf Schema
+# Registry is NOT used, so builds don't depend on buf.build availability or its
+# rate limits, and an unpinned plugin can never pull in connect-go v2.
+# ---------------------------------------------------------------------------
+FROM ${GO_IMAGE} AS proto-tools
+WORKDIR /src
+COPY scripts/proto-tools.conf ./
+RUN set -eux; \
+    . ./proto-tools.conf; \
+    export CGO_ENABLED=0 GOBIN=/out/bin; \
+    go install github.com/bufbuild/buf/cmd/buf@${BUF_VERSION}; \
+    go install google.golang.org/protobuf/cmd/protoc-gen-go@${PROTOC_GEN_GO_VERSION}; \
+    go install connectrpc.com/connect/cmd/protoc-gen-connect-go@${PROTOC_GEN_CONNECT_GO_VERSION}; \
+    go install github.com/sudorandom/protoc-gen-connect-openapi@${PROTOC_GEN_CONNECT_OPENAPI_VERSION}
+
+# ---------------------------------------------------------------------------
+# Frontend build (also runs protobuf generation, because protoc-gen-es comes
+# from the frontend's locked npm dependencies).
+# ---------------------------------------------------------------------------
+FROM ${NODE_IMAGE} AS frontend-builder
+
+ARG APP_VERSION
+ENV APP_VERSION=${APP_VERSION}
+# The production Vite build peaks at roughly 2 GB of JS heap (mostly the Monaco
+# editor and its web workers). Node's default heap limit depends on the memory
+# visible to the build, and is too small on many Docker Desktop setups, which
+# causes "JavaScript heap out of memory". Lower this if your Docker build VM has
+# less than ~4 GB of RAM; raise it if the build still runs out of memory.
+ARG NODE_BUILD_HEAP_MB=3072
+
 WORKDIR /app
-COPY buf.yaml buf.gen.yaml buf.lock ./
+
+COPY web/discopanel/package.json web/discopanel/package-lock.json ./web/discopanel/
+RUN cd web/discopanel && npm ci --no-audit --no-fund
+
+COPY --from=proto-tools /out/bin/ /usr/local/bin/
+COPY buf.yaml buf.gen.yaml ./
+COPY scripts/ ./scripts/
 COPY proto/ ./proto/
-RUN mkdir -p web/discopanel/static pkg/proto web/discopanel/src/lib/proto && buf generate
+COPY third_party/ ./third_party/
+RUN SKIP_TOOL_INSTALL=1 TOOLS_BIN=/usr/local/bin sh scripts/gen-proto.sh
 
-FROM node:alpine AS frontend-builder
+COPY web/discopanel/ ./web/discopanel/
+RUN cd web/discopanel && NODE_OPTIONS="--max-old-space-size=${NODE_BUILD_HEAP_MB}" npm run build
 
-ARG APP_VERSION
-ENV APP_VERSION=${APP_VERSION}
-
-WORKDIR /app/web/discopanel
-
-COPY web/discopanel/package*.json ./
-RUN npm ci
-
-COPY web/discopanel/ ./
-COPY --from=proto-builder /app/web/discopanel/src/lib/proto ./src/lib/proto/
-COPY --from=proto-builder /app/web/discopanel/static/schemav1.yaml ./static/
-
-RUN npm run build
-
-FROM golang:alpine AS backend-builder
+# ---------------------------------------------------------------------------
+# Backend build. CGO is required (SQLite driver: mattn/go-sqlite3).
+# ---------------------------------------------------------------------------
+FROM ${GO_IMAGE} AS backend-builder
 
 ARG APP_VERSION
 ENV APP_VERSION=${APP_VERSION}
 
-RUN apk add --no-cache gcc musl-dev sqlite-dev
+RUN apk add --no-cache gcc musl-dev
 
 WORKDIR /app
 
@@ -36,25 +80,66 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-COPY --from=proto-builder /app/pkg/proto ./pkg/proto/
+COPY --from=frontend-builder /app/pkg/proto ./pkg/proto/
 COPY --from=frontend-builder /app/web/discopanel/build ./web/discopanel/build
 
-RUN CGO_ENABLED=1 GOOS=linux go build -a -installsuffix cgo -o discopanel ./cmd/discopanel
+RUN CGO_ENABLED=1 GOOS=linux go build -trimpath \
+      -ldflags "-s -w" \
+      -o /out/discopanel ./cmd/discopanel
 
-FROM alpine:latest
+# ---------------------------------------------------------------------------
+# Native Linux binary for systemd installs (not used by the image itself).
+# Built against glibc (Debian bookworm), so it runs on Debian 12+ hosts/LXCs.
+#   docker build --platform linux/amd64 -f docker/Dockerfile.discopanel \
+#     --target native-binary --output type=local,dest=dist .
+# produces dist/discopanel-linux-amd64
+# ---------------------------------------------------------------------------
+FROM ${NATIVE_GO_IMAGE} AS native-builder
 
 ARG APP_VERSION
 ENV APP_VERSION=${APP_VERSION}
 
-RUN apk --no-cache add ca-certificates sqlite-libs
+WORKDIR /app
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+COPY --from=frontend-builder /app/pkg/proto ./pkg/proto/
+COPY --from=frontend-builder /app/web/discopanel/build ./web/discopanel/build
+
+RUN CGO_ENABLED=1 GOOS=linux go build -trimpath \
+      -ldflags "-s -w" \
+      -o /out/discopanel-linux-amd64 ./cmd/discopanel
+
+FROM scratch AS native-binary
+COPY --from=native-builder /out/discopanel-linux-amd64 /
+
+# ---------------------------------------------------------------------------
+# Runtime
+# ---------------------------------------------------------------------------
+FROM ${RUNTIME_IMAGE}
+
+ARG APP_VERSION
+ENV APP_VERSION=${APP_VERSION}
+
+# ca-certificates: HTTPS to Mojang/CurseForge/Modrinth/OIDC providers
+# tzdata: makes TZ=... work for schedules and log timestamps
+# wget: used by the container HEALTHCHECK
+RUN apk --no-cache add ca-certificates tzdata wget
 
 WORKDIR /app
 
-COPY --from=backend-builder /app/discopanel .
+COPY --from=backend-builder /out/discopanel ./discopanel
 COPY config.example.yaml ./
 
-#RUN mkdir -p data/servers backups tmp
+# Persistent state lives under /app/data (database + server files),
+# /app/backups and /app/tmp. Bind-mount all of them from the host in production.
+RUN mkdir -p /app/data /app/backups /app/tmp
 
 EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD wget -q -O /dev/null "http://127.0.0.1:${DISCOPANEL_SERVER_PORT:-8080}/api/v1/health" || exit 1
 
 CMD ["./discopanel"]

@@ -7,3 +7,6 @@ bun.lockb
 
 # Miscellaneous
 /static/
+
+# Generated protobuf code (scripts/gen-proto.sh)
+/src/lib/proto/

@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -73,6 +74,16 @@ type DockerConfig struct {
 	RegistryURL  string            `mapstructure:"registry_url" json:"registry_url"`
 	DNS          string            `mapstructure:"dns" json:"dns"`
 	Labels       map[string]string `mapstructure:"labels" json:"labels"`
+	// StopTimeout is how long (seconds) Docker waits after asking a Minecraft
+	// server to stop before it is force-killed. Large modded servers need time
+	// to save their worlds; killing them early risks world corruption.
+	StopTimeout int `mapstructure:"stop_timeout" json:"stop_timeout"`
+	// CleanupOrphans controls what happens at startup to containers labelled
+	// discopanel.managed=true that the database does not know about:
+	//   "safe" (default) - remove only stopped orphans whose server/module id is
+	//                      unknown; running or recognised containers are kept.
+	//   "off"            - never remove anything, only log.
+	CleanupOrphans string `mapstructure:"cleanup_orphans" json:"cleanup_orphans"`
 }
 
 type StorageConfig struct {
@@ -80,6 +91,12 @@ type StorageConfig struct {
 	BackupDir     string `mapstructure:"backup_dir" json:"backup_dir"`
 	TempDir       string `mapstructure:"temp_dir" json:"temp_dir"`
 	MaxUploadSize int64  `mapstructure:"max_upload_size" json:"max_upload_size"`
+	// HostDataPath is the path on the Docker HOST that corresponds to DataDir
+	// when DiscoPanel itself runs inside a container (env:
+	// DISCOPANEL_HOST_DATA_PATH). Empty when DiscoPanel runs directly on the
+	// host, or when the data directory is mounted at the same path inside and
+	// outside the container.
+	HostDataPath string `mapstructure:"host_data_path" json:"host_data_path"`
 }
 
 type ProxyConfig struct {
@@ -133,9 +150,14 @@ func Load(configPath string) (*Config, error) {
 	v.SetConfigName("config")
 	v.SetConfigType("yaml")
 
-	// Add config paths
+	// Add config paths. -config may name a file (the documented default is
+	// ./config.yaml) or a directory containing config.yaml.
 	if configPath != "" {
-		v.AddConfigPath(configPath)
+		if info, err := os.Stat(configPath); err == nil && !info.IsDir() {
+			v.SetConfigFile(configPath)
+		} else if err == nil && info.IsDir() {
+			v.AddConfigPath(configPath)
+		}
 	}
 	v.AddConfigPath(".")
 	v.AddConfigPath("./config")
@@ -148,6 +170,8 @@ func Load(configPath string) (*Config, error) {
 	v.SetEnvPrefix("DISCOPANEL")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AutomaticEnv()
+	// Backward-compatible env names documented in docker-compose.yml.
+	_ = v.BindEnv("storage.host_data_path", "DISCOPANEL_STORAGE_HOST_DATA_PATH", "DISCOPANEL_HOST_DATA_PATH")
 
 	// Read config file
 	if err := v.ReadInConfig(); err != nil {
@@ -204,6 +228,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("docker.registry_url", "")
 	v.SetDefault("docker.dns", "")
 	v.SetDefault("docker.labels", map[string]string{})
+	v.SetDefault("docker.stop_timeout", 120)
+	v.SetDefault("docker.cleanup_orphans", "safe")
 
 	// Storage defaults
 	dataDir, err := filepath.Abs("./data")
@@ -214,6 +240,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("storage.backup_dir", "./backups")
 	v.SetDefault("storage.temp_dir", "./tmp")
 	v.SetDefault("storage.max_upload_size", 500*1024*1024) // 500MB
+	v.SetDefault("storage.host_data_path", "")
 
 	// Proxy defaults
 	v.SetDefault("proxy.enabled", false)
@@ -288,6 +315,32 @@ func validateConfig(cfg *Config) error {
 	cfg.Storage.TempDir, err = filepath.Abs(cfg.Storage.TempDir)
 	if err != nil {
 		return fmt.Errorf("invalid temp directory: %w", err)
+	}
+
+	if cfg.Storage.HostDataPath != "" {
+		if !filepath.IsAbs(cfg.Storage.HostDataPath) && !strings.HasPrefix(cfg.Storage.HostDataPath, "/") {
+			return fmt.Errorf("storage.host_data_path (DISCOPANEL_HOST_DATA_PATH) must be an absolute host path, got %q", cfg.Storage.HostDataPath)
+		}
+		// Host paths are always Linux paths for the Docker daemon.
+		cfg.Storage.HostDataPath = strings.TrimRight(cfg.Storage.HostDataPath, "/")
+		if cfg.Storage.HostDataPath == "" {
+			return fmt.Errorf("storage.host_data_path must not be the filesystem root")
+		}
+	}
+
+	if cfg.Docker.StopTimeout <= 0 {
+		cfg.Docker.StopTimeout = 120
+	}
+	switch cfg.Docker.CleanupOrphans {
+	case "", "safe":
+		cfg.Docker.CleanupOrphans = "safe"
+	case "off":
+	default:
+		return fmt.Errorf("docker.cleanup_orphans must be \"safe\" or \"off\", got %q", cfg.Docker.CleanupOrphans)
+	}
+
+	if cfg.Docker.SyncInterval <= 0 {
+		cfg.Docker.SyncInterval = 5
 	}
 
 	// Validate port ranges

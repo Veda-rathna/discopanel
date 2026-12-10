@@ -7,7 +7,7 @@
 	import { toast } from 'svelte-sonner';
 	import type { ModuleTemplate } from '$lib/proto/discopanel/v1/module_pb';
 	import { ModuleTemplateType } from '$lib/proto/discopanel/v1/module_pb';
-	import { Loader2, Plus, Trash2, Settings, Package, RefreshCw, Layers } from '@lucide/svelte';
+	import { Loader2, Plus, Trash2, Settings, RefreshCw, Layers } from '@lucide/svelte';
 	import ModuleTemplateCreateDialog from '$lib/components/server/ModuleTemplateCreateDialog.svelte';
 	import { onMount } from 'svelte';
 
@@ -58,6 +58,8 @@
 	}
 
 	let categories = $derived.by(() => {
+		// Local, non-reactive set: the $derived re-runs when templates change
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity
 		const cats = new Set<string>();
 		templates.forEach((t) => {
 			if (t.category) cats.add(t.category);

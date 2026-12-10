@@ -176,7 +176,20 @@ func (s *Scheduler) executeBackupTask(ctx context.Context, server *storage.Serve
 		backupName = task.Name
 	}
 	prefix := files.SanitizePathName(backupName)
-	destPath := filepath.Join(destDir, fmt.Sprintf("%s_%s.zip", prefix, time.Now().UTC().Format("20060102-150405")))
+	stamp := time.Now().UTC().Format("20060102-150405")
+	destPath := filepath.Join(destDir, fmt.Sprintf("%s_%s.zip", prefix, stamp))
+	// Never replace an existing backup (two tasks with the same name can
+	// finish within the same second)
+	for i := 1; fileExists(destPath) || fileExists(destPath+".partial"); i++ {
+		destPath = filepath.Join(destDir, fmt.Sprintf("%s_%s-%d.zip", prefix, stamp, i))
+	}
+
+	// Refuse to start when the backup disk is nearly full: running out of
+	// space mid-backup can also break the Minecraft server itself if the
+	// backups share its disk.
+	if err := checkBackupSpace(destDir, server.DataPath, paths); err != nil {
+		return "", err
+	}
 
 	exclude := buildExcludeFunc(config.Exclude)
 	// Never archive the backup folder into itself if it lives inside the server directory
@@ -234,6 +247,40 @@ func (s *Scheduler) executeBackupTask(ctx context.Context, server *storage.Serve
 		output += fmt.Sprintf("; prune warning: %v", pruneErr)
 	}
 	return output, nil
+}
+
+func fileExists(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil
+}
+
+// minBackupFreeSpace is the free space always left on the backup filesystem.
+const minBackupFreeSpace = 1 << 30 // 1 GiB
+
+// checkBackupSpace fails when the free space at destDir is below 1 GiB, or
+// below half the uncompressed size of what will be archived (a conservative
+// estimate for compressed Minecraft worlds) plus that 1 GiB margin. When free
+// space can't be determined the check is skipped.
+func checkBackupSpace(destDir, dataPath string, paths []string) error {
+	free, err := files.FreeSpace(destDir)
+	if err != nil {
+		return nil
+	}
+	var total int64
+	for _, p := range paths {
+		if size, err := files.CalculateDirSize(filepath.Join(dataPath, p)); err == nil {
+			total += size
+		}
+	}
+	need := uint64(minBackupFreeSpace)
+	if total > 0 {
+		need += uint64(total) / 2
+	}
+	if free < need {
+		return fmt.Errorf("not enough free space for a backup in %s: %s free, about %s needed (data to archive: %s)",
+			destDir, formatBytes(int64(free)), formatBytes(int64(need)), formatBytes(total))
+	}
+	return nil
 }
 
 func (s *Scheduler) serverBackupLock(serverID string) *sync.Mutex {
